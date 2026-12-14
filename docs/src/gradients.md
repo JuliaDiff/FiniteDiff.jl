@@ -21,7 +21,7 @@ When using `GradientCache` with pre-computed function values:
 
 - If you provide `fx`, then `fx` will be used in forward differencing to skip a function call
 - You must update `cache.fx` before each call to `finite_difference_gradient!`
-- For immutable types (scalars, `StaticArray`), use `@set` from [Setfield.jl](https://github.com/jw3126/Setfield.jl)
+- For immutable types (scalars, `StaticArray`), use `@set` from [Accessors.jl](https://github.com/JuliaObjects/Accessors.jl)
 - Consider aliasing existing arrays into the cache for memory efficiency
 
 ## Functions
