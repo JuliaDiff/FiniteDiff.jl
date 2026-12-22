@@ -102,7 +102,7 @@ GradientCache{Float64, Vector{Float64}, Vector{Float64}, Vector{Float64}, Val{:c
 ```
 """
 function GradientCache(
-        fx::Fx,# match order in struct for Setfield
+        fx::Fx,# match order in struct for Accessors
         c1::T,
         c2::T,
         c3::T,

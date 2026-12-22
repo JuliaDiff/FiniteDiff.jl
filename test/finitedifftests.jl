@@ -1,4 +1,4 @@
-using FiniteDiff, Test, LinearAlgebra, Setfield # should probably create a new Project.toml for tests to use Setfield, not needed in main package
+using FiniteDiff, Test, LinearAlgebra, Accessors
 
 # code quality guards
 @test isempty(detect_unbound_args(FiniteDiff))
