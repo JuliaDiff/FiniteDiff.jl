@@ -187,164 +187,359 @@ function _make_Ji(::AbstractArray, xtype, dx, color_i, nrows, ncols)
 end
 
 """
-    _finite_difference_jacobian_batch(f, x, fdtype, returntype, f_in; relstep, absstep, dir)
+    BatchJacobianCache{XType, FXType, EpsType, ColorType, SparsityType, fdtype, returntype}
 
-Internal function implementing vectorized/batched finite difference Jacobian computation.
-
-When `batch=true` is passed to `finite_difference_jacobian`, this function is called instead
-of the standard column-by-column approach. The function `f` is expected to accept a matrix
-where each column is an input point, and return a matrix where each column is the
-corresponding output. This allows GPU-parallelized or otherwise vectorized functions to
-evaluate all perturbations in a single call.
-
-For forward differences, a single call to `f` is made with `n+1` columns (base point + `n`
-perturbations) if `f_in` is not provided, or `n` columns if `f_in` is provided.
-For central differences, `2n` columns are used (forward and backward perturbations).
-For complex step, `n` columns are used with complex perturbations.
+Preallocated cache for batched finite difference Jacobian evaluation.
 """
-function _finite_difference_jacobian_batch(f, x, fdtype, returntype, f_in;
-        relstep, absstep, dir)
-    fdtype isa Type && (fdtype = fdtype())
-    n = length(x)
+struct BatchJacobianCache{XType, FXType, EpsType, ColorType, SparsityType,
+    fdtype, returntype}
+    X::XType
+    FX::FXType
+    epsilons::EpsType
+    colorvec::ColorType
+    sparsity::SparsityType
+end
+
+_batch_ncols(::Val{:forward}, ncolors::Int, has_f_in::Bool = false) =
+    has_f_in ? ncolors : ncolors + 1
+_batch_ncols(::Val{:central}, ncolors::Int, has_f_in::Bool = false) = 2 * ncolors
+_batch_ncols(::Val{:complex}, ncolors::Int, has_f_in::Bool = false) = ncolors
+
+function _validate_batch_fdtype(fdtype_val, returntype)
+    (fdtype_val == Val(:forward) || fdtype_val == Val(:central) ||
+     (fdtype_val == Val(:complex) && returntype <: Real)) || fdtype_error(returntype)
+    nothing
+end
+
+"""
+    FiniteDiff.BatchJacobianCache(X, FX, epsilons, fdtype = Val(:forward), returntype = ...;
+        colorvec = 1:size(X, 1), sparsity = nothing)
+
+Non-allocating cache constructor. `FX` may be `nothing` for out-of-place calls,
+and `epsilons` may be `nothing` for `Val(:complex)`.
+"""
+function BatchJacobianCache(
+        X,
+        FX,
+        epsilons,
+        fdtype::Union{Val{T1}, Type{T1}} = Val(:forward),
+        returntype::Type{T2} = begin
+            rt = FX === nothing ? eltype(X) : eltype(FX)
+            (fdtype === Val(:complex) || fdtype === Val{:complex}) ? real(rt) : rt
+        end;
+        colorvec = 1:size(X, 1),
+        sparsity = nothing) where {T1, T2}
+    fdtype_val = fdtype isa Type ? fdtype() : fdtype
+    _validate_batch_fdtype(fdtype_val, returntype)
+    BatchJacobianCache{typeof(X), typeof(FX), typeof(epsilons), typeof(colorvec),
+        typeof(sparsity), typeof(fdtype_val), returntype}(
+        X, FX, epsilons, colorvec, sparsity)
+end
+
+function _make_batch_cache(x, m::Int, fdtype, returntype;
+        fx_template = x,
+        inplace::Union{Val, Type} = Val(true),
+        colorvec = 1:length(x),
+        sparsity = nothing,
+        has_f_in::Bool = false)
+    fdtype_val = fdtype isa Type ? fdtype() : fdtype
+    inplace_val = inplace isa Type ? inplace() : inplace
+    _validate_batch_fdtype(fdtype_val, returntype)
+    ncolors = maximum(colorvec)
+    ncols = _batch_ncols(fdtype_val, ncolors, has_f_in)
+    x_eltype = fdtype_val == Val(:complex) && eltype(x) <: Real ?
+        complex(eltype(x)) : eltype(x)
+    X = similar(x, x_eltype, length(x), ncols)
+    FX = inplace_val == Val(true) ?
+        similar(fx_template,
+            fdtype_val == Val(:complex) && returntype <: Real ? complex(returntype) : returntype,
+            m, ncols) : nothing
+    epsilons = fdtype_val == Val(:complex) ?
+        nothing : similar(x, float(real(eltype(x))), ncolors)
+    BatchJacobianCache{typeof(X), typeof(FX), typeof(epsilons), typeof(colorvec),
+        typeof(sparsity), typeof(fdtype_val), returntype}(
+        X, FX, epsilons, colorvec, sparsity)
+end
+
+"""
+    FiniteDiff.BatchJacobianCache(x, fx, fdtype = Val(:forward), returntype = eltype(fx);
+        inplace = Val(true), colorvec = 1:length(x), sparsity = nothing)
+
+Allocating cache constructor supporting non-square Jacobians with output prototype `fx`.
+"""
+function BatchJacobianCache(
+        x,
+        fx,
+        fdtype::Union{Val{T1}, Type{T1}} = Val(:forward),
+        returntype::Type{T2} = eltype(fx);
+        inplace::Union{Val{T3}, Type{T3}} = Val(true),
+        colorvec = 1:length(x),
+        sparsity = nothing) where {T1, T2, T3}
+    _make_batch_cache(x, length(fx), fdtype, returntype;
+        fx_template = fx, inplace = inplace, colorvec = colorvec, sparsity = sparsity)
+end
+
+"""
+    FiniteDiff.BatchJacobianCache(x, fdtype = Val(:forward), returntype = eltype(x);
+        inplace = Val(true), colorvec = 1:length(x), sparsity = nothing)
+
+Allocating cache constructor assuming a square Jacobian.
+"""
+function BatchJacobianCache(
+        x,
+        fdtype::Union{Val{T1}, Type{T1}} = Val(:forward),
+        returntype::Type{T2} = eltype(x);
+        inplace::Union{Val{T3}, Type{T3}} = Val(true),
+        colorvec = 1:length(x),
+        sparsity = nothing) where {T1, T2, T3}
+    BatchJacobianCache(x, x, fdtype, returntype;
+        inplace = inplace, colorvec = colorvec, sparsity = sparsity)
+end
+
+_is_identity_coloring(colorvec::AbstractUnitRange, n::Int) =
+    first(colorvec) == 1 && last(colorvec) == n
+_is_identity_coloring(colorvec, n::Int) = false
+
+function _add_batch_diag!(X, v, col_offset::Int, sign::Int = 1)
+    if ArrayInterface.fast_scalar_indexing(X)
+        @inbounds for i in axes(X, 1)
+            X[i, i + col_offset] += sign * (v isa AbstractVector ? v[i] : v)
+        end
+    else
+        view(X, diagind(X, col_offset)) .+= sign .* v
+    end
+    nothing
+end
+
+function _fill_batch_inputs!(X, epsilons, x, fdtype, has_f_in::Bool,
+        colorvec, sparsity, relstep, absstep, dir)
     vecx = _vec(x)
+    n = length(vecx)
+    ncolors = maximum(colorvec)
 
+    if sparsity === nothing && _is_identity_coloring(colorvec, n)
+        X .= vecx
+        if fdtype == Val(:forward)
+            epsilons .= max.(relstep .* abs.(vecx), absstep) .* dir
+            _add_batch_diag!(X, epsilons, has_f_in ? 0 : 1)
+        elseif fdtype == Val(:central)
+            epsilons .= max.(relstep .* abs.(vecx), absstep)
+            _add_batch_diag!(X, epsilons, 0)
+            _add_batch_diag!(X, epsilons, n, -1)
+        else # Val(:complex)
+            _add_batch_diag!(X, im * eps(real(eltype(x))), 0)
+        end
+        return nothing
+    end
+
+    vec_colorvec = _vec(colorvec)
+    if fdtype == Val(:complex)
+        step = im * eps(real(eltype(x)))
+        for color_i in 1:ncolors
+            col = view(X, :, color_i)
+            mask = vec_colorvec .== color_i
+            @. col = vecx + step * mask
+        end
+        return nothing
+    end
+
+    is_fwd = fdtype == Val(:forward)
+    col_offset = (is_fwd && !has_f_in) ? 1 : 0
+    col_offset == 1 && (view(X, :, 1) .= vecx)
+    eps_cpu = Vector{float(real(eltype(vecx)))}(undef, ncolors)
+    for color_i in 1:ncolors
+        mask = vec_colorvec .== color_i
+        epsilon_c = compute_epsilon(fdtype, sqrt(norm(vecx .* mask)), relstep, absstep, dir)
+        eps_cpu[color_i] = epsilon_c
+        col = view(X, :, color_i + col_offset)
+        @. col = vecx + epsilon_c * mask
+        if !is_fwd
+            col_bwd = view(X, :, ncolors + color_i)
+            @. col_bwd = vecx - epsilon_c * mask
+        end
+    end
+    copyto!(epsilons, eps_cpu)
+    nothing
+end
+
+function _batch_diff!(dest, FX, eps_used, fdtype, f_in, ncolors, x)
     if fdtype == Val(:forward)
-        epsilons = [compute_epsilon(Val(:forward), vecx[i], relstep, absstep, dir) for i in 1:n]
-
+        eps_row = transpose(eps_used)
         if f_in isa Nothing
-            # Include x as the first column so we only call f once
-            X = repeat(vecx, 1, n + 1)
-            for i in 1:n
-                X[i, i + 1] += epsilons[i]
-            end
-            FX = f(X)
-            fx_col = @view FX[:, 1]
-            J = similar(FX, size(FX, 1), n)
-            for i in 1:n
-                @. J[:, i] = (FX[:, i + 1] - fx_col) / epsilons[i]
+            dest .= (@view(FX[:, 2:(ncolors + 1)]) .- @view(FX[:, 1])) ./ eps_row
+        else
+            dest .= (FX .- _vec(f_in)) ./ eps_row
+        end
+    elseif fdtype == Val(:central)
+        dest .= (@view(FX[:, 1:ncolors]) .-
+            @view(FX[:, (ncolors + 1):(2 * ncolors)])) ./ (2 .* transpose(eps_used))
+    else # Val(:complex)
+        dest .= imag.(FX) ./ eps(real(eltype(x)))
+    end
+    dest
+end
+
+function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
+        colorvec, sparsity, jac_prototype, relstep, absstep, dir) where {F}
+    ncolors = maximum(colorvec)
+    has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
+    _fill_batch_inputs!(X_used, eps_used, x, fdtype, has_f_in,
+        colorvec, sparsity, relstep, absstep, dir)
+    FX = f(X_used)
+
+    dF = if fdtype == Val(:forward)
+        eps_row = transpose(eps_used)
+        has_f_in ? (FX .- _vec(f_in)) ./ eps_row :
+            (@view(FX[:, 2:(ncolors + 1)]) .- @view(FX[:, 1])) ./ eps_row
+    elseif fdtype == Val(:central)
+        (@view(FX[:, 1:ncolors]) .- @view(FX[:, (ncolors + 1):(2 * ncolors)])) ./
+            (2 .* transpose(eps_used))
+    else # Val(:complex)
+        imag.(FX) ./ eps(real(eltype(x)))
+    end
+
+    if jac_prototype isa Nothing && sparsity isa Nothing
+        return dF
+    end
+
+    J = jac_prototype isa Nothing ?
+        zeros(eltype(dF), size(sparsity)) : zero(jac_prototype)
+    nrows, ncols = size(J)
+    if sparsity isa Nothing
+        @inbounds for color_i in 1:ncolors
+            J = J + _make_Ji(J, eltype(x), @view(dF[:, color_i]), color_i, nrows, ncols)
+        end
+    else
+        rows_index, cols_index = sparsity isa DenseMatrix ?
+            _findstructralnz(sparsity) : ArrayInterface.findstructralnz(sparsity)
+        @inbounds for color_i in 1:ncolors
+            J = J + _make_Ji(J, rows_index, cols_index, @view(dF[:, color_i]),
+                colorvec, color_i, nrows, ncols)
+        end
+    end
+    J
+end
+
+function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_in,
+        colorvec, sparsity, relstep, absstep, dir) where {F}
+    ncolors = maximum(colorvec)
+    has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
+    _fill_batch_inputs!(X_used, eps_used, x, fdtype, has_f_in,
+        colorvec, sparsity, relstep, absstep, dir)
+    f(FX_used, X_used)
+
+    if sparsity isa Nothing
+        _batch_diff!(J, FX_used, eps_used, fdtype, f_in, ncolors, x)
+        return nothing
+    end
+
+    _, n = size(J)
+    _color = reshape(colorvec, axes(x)...)
+    rows_index, cols_index = if _use_findstructralnz(sparsity)
+        ArrayInterface.findstructralnz(sparsity)
+    elseif sparsity isa DenseMatrix
+        _findstructralnz(sparsity)
+    else
+        nothing, nothing
+    end
+    fill_matrix!(J, false)
+    sparseCSC_common_sparsity = _use_sparseCSC_common_sparsity(J, sparsity)
+    fast_idx = ArrayInterface.fast_scalar_indexing(X_used)
+
+    dF = if fdtype == Val(:forward)
+        dest = has_f_in ? FX_used : @view(FX_used[:, 2:(ncolors + 1)])
+        _batch_diff!(dest, FX_used, eps_used, fdtype, f_in, ncolors, x)
+    elseif fdtype == Val(:central)
+        _batch_diff!(@view(FX_used[:, 1:ncolors]), FX_used, eps_used, fdtype, f_in, ncolors, x)
+    else # Val(:complex)
+        imag.(FX_used) ./ eps(real(eltype(x)))
+    end
+
+    @inbounds for color_i in 1:ncolors
+        dx = @view(dF[:, color_i])
+        if fast_idx
+            if sparseCSC_common_sparsity
+                _colorediteration!(J, dx, colorvec, color_i, n)
+            else
+                _colorediteration!(J, sparsity, rows_index, cols_index, dx,
+                    colorvec, color_i, n)
             end
         else
-            X = repeat(vecx, 1, n)
-            for i in 1:n
-                X[i, i] += epsilons[i]
-            end
-            FX = f(X)
-            vfx = _vec(f_in)
-            J = similar(FX, size(FX, 1), n)
-            for i in 1:n
-                @. J[:, i] = (FX[:, i] - vfx) / epsilons[i]
-            end
+            fast_jacobian_setindex!(J, rows_index, cols_index, _color, color_i, dx)
         end
-        return J
+    end
+    nothing
+end
 
-    elseif fdtype == Val(:central)
-        epsilons = [compute_epsilon(Val(:central), vecx[i], relstep, absstep, dir) for i in 1:n]
+"""
+    FiniteDiff.finite_difference_jacobian(f, x, cache::BatchJacobianCache, f_in = nothing;
+        relstep, absstep, colorvec, sparsity, jac_prototype, dir)
 
-        # Build matrix with 2n columns: [x+eps1*e1, x-eps1*e1, x+eps2*e2, x-eps2*e2, ...]
-        X = repeat(vecx, 1, 2n)
-        for i in 1:n
-            X[i, 2i - 1] += epsilons[i]
-            X[i, 2i] -= epsilons[i]
-        end
-        FX = f(X)
-        J = similar(FX, size(FX, 1), n)
-        for i in 1:n
-            @. J[:, i] = (FX[:, 2i - 1] - FX[:, 2i]) / (2 * epsilons[i])
-        end
-        return J
-
-    elseif fdtype == Val(:complex) && returntype <: Real
-        epsilon = eps(eltype(x))
-
-        # Build complex matrix with n columns
-        X = repeat(complex.(vecx), 1, n)
-        for i in 1:n
-            X[i, i] += im * epsilon
-        end
-        FX = f(X)
-        J = similar(FX, real(eltype(FX)), size(FX, 1), n)
-        for i in 1:n
-            @. J[:, i] = imag(FX[:, i]) / epsilon
-        end
-        return J
+Compute the Jacobian of a column-batched out-of-place function `f(X)` in a
+single call using a preallocated [`BatchJacobianCache`](@ref).
+"""
+function finite_difference_jacobian(
+        f::F,
+        x,
+        cache::BatchJacobianCache{XType, FXType, EpsType, cType, sType, fdtype, returntype},
+        f_in = nothing;
+        relstep = default_relstep(fdtype, eltype(x)),
+        absstep = relstep,
+        colorvec = cache.colorvec,
+        sparsity = cache.sparsity,
+        jac_prototype = nothing,
+        dir = true) where {F, XType, FXType, EpsType, cType, sType, fdtype, returntype}
+    ncolors = maximum(colorvec)
+    has_f_in = fdtype() == Val(:forward) && !(f_in isa Nothing)
+    ncols_needed = _batch_ncols(fdtype(), ncolors, has_f_in)
+    if size(cache.X, 2) == ncols_needed
+        return _batch_jacobian_oop(f, x, cache.X, cache.epsilons, fdtype(),
+            f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir)
+    elseif size(cache.X, 2) > ncols_needed
+        eps_used = cache.epsilons === nothing ? nothing : @view(cache.epsilons[1:ncolors])
+        return _batch_jacobian_oop(f, x, @view(cache.X[:, 1:ncols_needed]), eps_used,
+            fdtype(), f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir)
     else
-        fdtype_error(returntype)
+        throw(DimensionMismatch(
+            "BatchJacobianCache.X has $(size(cache.X, 2)) columns, expected at least $ncols_needed"))
     end
 end
 
 """
-    _finite_difference_jacobian_batch!(J, f, x, fdtype, returntype, f_in; relstep, absstep, dir)
+    FiniteDiff.finite_difference_jacobian!(J, f, x, cache::BatchJacobianCache, f_in = nothing;
+        relstep, absstep, colorvec, sparsity, dir)
 
-Internal in-place function implementing vectorized/batched finite difference Jacobian computation.
-
-When `batch=true` is passed to `finite_difference_jacobian!`, this function is called instead
-of the standard column-by-column approach. The function `f` is expected to accept two matrix
-arguments `f(FX, X)` where `X` has columns of input points and `FX` is filled with the
-corresponding outputs.
+Compute the Jacobian of a column-batched in-place function `f(FX, X)` into `J`
+in a single call using a preallocated [`BatchJacobianCache`](@ref).
 """
-function _finite_difference_jacobian_batch!(J, f, x, fdtype, returntype, f_in;
-        relstep, absstep, dir)
-    fdtype isa Type && (fdtype = fdtype())
-    m, n = size(J)
-    vecx = _vec(x)
-
-    if fdtype == Val(:forward)
-        epsilons = [compute_epsilon(Val(:forward), vecx[i], relstep, absstep, dir) for i in 1:n]
-
-        if f_in isa Nothing
-            # n+1 columns: base point + n perturbations
-            X = repeat(vecx, 1, n + 1)
-            for i in 1:n
-                X[i, i + 1] += epsilons[i]
-            end
-            FX = similar(x, m, n + 1)
-            f(FX, X)
-            for i in 1:n
-                @. J[:, i] = (FX[:, i + 1] - FX[:, 1]) / epsilons[i]
-            end
-        else
-            X = repeat(vecx, 1, n)
-            for i in 1:n
-                X[i, i] += epsilons[i]
-            end
-            FX = similar(x, m, n)
-            f(FX, X)
-            vfx = _vec(f_in)
-            for i in 1:n
-                @. J[:, i] = (FX[:, i] - vfx) / epsilons[i]
-            end
-        end
-
-    elseif fdtype == Val(:central)
-        epsilons = [compute_epsilon(Val(:central), vecx[i], relstep, absstep, dir) for i in 1:n]
-
-        X = repeat(vecx, 1, 2n)
-        for i in 1:n
-            X[i, 2i - 1] += epsilons[i]
-            X[i, 2i] -= epsilons[i]
-        end
-        FX = similar(x, m, 2n)
-        f(FX, X)
-        for i in 1:n
-            @. J[:, i] = (FX[:, 2i - 1] - FX[:, 2i]) / (2 * epsilons[i])
-        end
-
-    elseif fdtype == Val(:complex) && returntype <: Real
-        epsilon = eps(eltype(x))
-
-        X = repeat(complex.(vecx), 1, n)
-        for i in 1:n
-            X[i, i] += im * epsilon
-        end
-        FX = similar(X, Complex{eltype(x)}, m, n)
-        f(FX, X)
-        for i in 1:n
-            @. J[:, i] = imag(FX[:, i]) / epsilon
-        end
+function finite_difference_jacobian!(
+        J,
+        f::F,
+        x,
+        cache::BatchJacobianCache{XType, FXType, EpsType, cType, sType, fdtype, returntype},
+        f_in = nothing;
+        relstep = default_relstep(fdtype, eltype(x)),
+        absstep = relstep,
+        colorvec = cache.colorvec,
+        sparsity = cache.sparsity,
+        dir = true) where {F, XType, FXType, EpsType, cType, sType, fdtype, returntype}
+    cache.FX === nothing && throw(ArgumentError(
+        "BatchJacobianCache.FX is `nothing`; construct the cache with `inplace = Val(true)` for `finite_difference_jacobian!`"))
+    ncolors = maximum(colorvec)
+    has_f_in = fdtype() == Val(:forward) && !(f_in isa Nothing)
+    ncols_needed = _batch_ncols(fdtype(), ncolors, has_f_in)
+    if size(cache.X, 2) == ncols_needed && size(cache.FX, 2) == ncols_needed
+        return _batch_jacobian_iip!(J, f, x, cache.X, cache.FX, cache.epsilons,
+            fdtype(), f_in, colorvec, sparsity, relstep, absstep, dir)
+    elseif size(cache.X, 2) >= ncols_needed && size(cache.FX, 2) >= ncols_needed
+        eps_used = cache.epsilons === nothing ? nothing : @view(cache.epsilons[1:ncolors])
+        return _batch_jacobian_iip!(J, f, x, @view(cache.X[:, 1:ncols_needed]),
+            @view(cache.FX[:, 1:ncols_needed]), eps_used, fdtype(),
+            f_in, colorvec, sparsity, relstep, absstep, dir)
     else
-        fdtype_error(returntype)
+        throw(DimensionMismatch(
+            "BatchJacobianCache requires at least $ncols_needed columns; got size(X, 2) = $(size(cache.X, 2)), size(FX, 2) = $(size(cache.FX, 2))"))
     end
-    nothing
 end
 
 """
@@ -359,7 +554,8 @@ end
         colorvec      = 1:length(x),
         sparsity      = nothing,
         jac_prototype = nothing,
-        dir           = true)
+        dir           = true,
+        batch         = false)
 
 Compute the Jacobian matrix of function `f` at point `x` using finite differences.
 
@@ -368,7 +564,7 @@ The Jacobian `J[i,j] = ∂f[i]/∂x[j]` is computed using the specified finite
 difference method. Supports sparse Jacobians via graph coloring.
 
 # Arguments
-- `f`: Function to differentiate (vector→vector map)
+- `f`: Function to differentiate (vector→vector map, or column-batched matrix→matrix map when `batch=true`)
 - `x::AbstractArray{<:Number}`: Point at which to evaluate the Jacobian
 - `fdtype::Type{T1}=Val{:forward}`: Finite difference method (`:forward`, `:central`, `:complex`)
 - `returntype::Type{T2}=eltype(x)`: Element type of the function output
@@ -381,6 +577,7 @@ difference method. Supports sparse Jacobians via graph coloring.
 - `sparsity=nothing`: Sparsity pattern for the Jacobian
 - `jac_prototype=nothing`: Prototype matrix defining Jacobian structure
 - `dir=true`: Direction for step size (typically ±1)
+- `batch=false`: When `true`, evaluate all perturbations in a single call `f(X)` where each column of `X` is an input point
 
 # Returns
 - Jacobian matrix `J` where `J[i,j] = ∂f[i]/∂x[j]`
@@ -397,8 +594,9 @@ J = finite_difference_jacobian(f, x)  # 2×2 matrix
 - Central differences: `O(2n)` function evaluations, `O(h²)` accuracy  
 - Complex step: `O(n)` function evaluations, machine precision accuracy
 - Sparse Jacobians use graph coloring to reduce function evaluations
+- With `batch=true`, `f` is evaluated once with `ncolors+1` columns (`:forward` without `f_in`), `ncolors` columns (`:forward` with `f_in` or `:complex`), or `2*ncolors` columns (`:central`)
 """
-function finite_difference_jacobian(f, x,
+Base.@constprop :aggressive function finite_difference_jacobian(f, x,
         fdtype = Val(:forward),
         returntype = eltype(x),
         f_in = nothing;
@@ -408,10 +606,17 @@ function finite_difference_jacobian(f, x,
         sparsity = nothing,
         jac_prototype = nothing,
         dir = true,
-        batch = false)
+        batch::Bool = false)
     if batch
-        return _finite_difference_jacobian_batch(f, x, fdtype, returntype, f_in;
-            relstep = relstep, absstep = absstep, dir = dir)
+        fdtype_val = fdtype isa Type ? fdtype() : fdtype
+        has_f_in = fdtype_val == Val(:forward) && !(f_in isa Nothing)
+        cache = _make_batch_cache(x, 0, fdtype_val, returntype;
+            inplace = Val(false), colorvec = colorvec, sparsity = sparsity,
+            has_f_in = has_f_in)
+        return finite_difference_jacobian(
+            f, x, cache, f_in; relstep = relstep, absstep = absstep,
+            colorvec = colorvec, sparsity = sparsity, jac_prototype = jac_prototype,
+            dir = dir)
     end
     if f_in isa Nothing
         fx = f(x)
@@ -613,9 +818,12 @@ end
         relstep  = default_relstep(fdtype, eltype(x)),
         absstep  = relstep,
         colorvec = 1:length(x),
-        sparsity = ArrayInterfaceCore.has_sparsestruct(J) ? J : nothing)
+        sparsity = ArrayInterfaceCore.has_sparsestruct(J) ? J : nothing,
+        dir      = true,
+        batch    = false)
 
-Cache-less.
+Cache-less. When `batch=true`, `f(FX, X)` is evaluated once with matrices whose
+columns hold the perturbation points and corresponding outputs.
 """
 function finite_difference_jacobian!(J,
         f,
@@ -627,10 +835,17 @@ function finite_difference_jacobian!(J,
         absstep = relstep,
         colorvec = 1:length(x),
         sparsity = ArrayInterface.has_sparsestruct(J) ? J : nothing,
-        batch = false)
+        dir = true,
+        batch::Bool = false)
     if batch
-        _finite_difference_jacobian_batch!(J, f, x, fdtype, returntype, f_in;
-            relstep = relstep, absstep = absstep, dir = true)
+        fdtype_val = fdtype isa Type ? fdtype() : fdtype
+        has_f_in = fdtype_val == Val(:forward) && !(f_in isa Nothing)
+        cache = _make_batch_cache(x, size(J, 1), fdtype_val, returntype;
+            inplace = Val(true), colorvec = colorvec, sparsity = sparsity,
+            has_f_in = has_f_in)
+        finite_difference_jacobian!(J, f, x, cache, f_in;
+            relstep = relstep, absstep = absstep, colorvec = colorvec,
+            sparsity = sparsity, dir = dir)
         return nothing
     end
     if f_in isa Nothing && fdtype == Val(:forward)
@@ -647,7 +862,7 @@ function finite_difference_jacobian!(J,
         cache = JacobianCache(x, f_in, fdtype, returntype)
     end
     finite_difference_jacobian!(J, f, x, cache, cache.fx; relstep = relstep,
-        absstep = absstep, colorvec = colorvec, sparsity = sparsity)
+        absstep = absstep, colorvec = colorvec, sparsity = sparsity, dir = dir)
 end
 
 function _findstructralnz(A::DenseMatrix)
