@@ -623,8 +623,12 @@ end
 const _NSView{T, N} = Union{
     SubArray{T, N, <:NoScalarArray},
     SubArray{T, N, <:Base.ReshapedArray{<:Any, <:Any, <:NoScalarArray}},
+    SubArray{T, N, <:SubArray{<:Any, <:Any, <:NoScalarArray}},
+    SubArray{T, N, <:Base.ReshapedArray{<:Any, <:Any, <:SubArray{<:Any, <:Any, <:NoScalarArray}}},
 }
-const _NSWrapped = Union{NoScalarArray, _NSView, Transpose{<:Any, <:NoScalarArray}}
+const _NSWrapped = Union{NoScalarArray, _NSView, Base.ReshapedArray{<:Any, <:Any, <:NoScalarArray},
+    Base.ReshapedArray{<:Any, <:Any, <:SubArray{<:Any, <:Any, <:NoScalarArray}},
+    Transpose{<:Any, <:NoScalarArray}}
 Base.size(a::NoScalarArray) = size(a.data)
 Base.IndexStyle(::Type{<:NoScalarArray}) = IndexLinear()
 Base.getindex(::NoScalarArray, ::Vararg{Int}) = error("scalar indexing disallowed")
@@ -636,6 +640,7 @@ Base.Array(a::_NSView) = Array(_unwrap_ns(a))
 Base.copyto!(dest::NoScalarArray, src::AbstractArray) = (copyto!(dest.data, src); dest)
 Base.copyto!(dest::NoScalarArray, src::NoScalarArray) = (copyto!(dest.data, src.data); dest)
 Base.copyto!(dest::Array, src::NoScalarArray) = (copyto!(dest, src.data); dest)
+Base.copyto!(dest::Array, src::_NSView) = (copyto!(dest, _unwrap_ns(src)); dest)
 LinearAlgebra.norm(a::NoScalarArray) = norm(a.data)
 Base.BroadcastStyle(::Type{<:_NSWrapped}) = Broadcast.ArrayStyle{NoScalarArray}()
 Base.BroadcastStyle(::Broadcast.ArrayStyle{NoScalarArray}, ::Broadcast.DefaultArrayStyle) = Broadcast.ArrayStyle{NoScalarArray}()
@@ -656,6 +661,12 @@ _unwrap_ns(x::Base.ReshapedArray{<:Any, <:Any, <:NoScalarArray}) = reshape(x.par
 _unwrap_ns(x::SubArray{<:Any, <:Any, <:NoScalarArray}) = view(x.parent.data, x.indices...)
 _unwrap_ns(x::SubArray{<:Any, <:Any, <:Base.ReshapedArray{<:Any, <:Any, <:NoScalarArray}}) =
     view(reshape(x.parent.parent.data, size(x.parent)), x.indices...)
+_unwrap_ns(x::SubArray{<:Any, <:Any, <:SubArray{<:Any, <:Any, <:NoScalarArray}}) =
+    view(_unwrap_ns(x.parent), x.indices...)
+_unwrap_ns(x::Base.ReshapedArray{<:Any, <:Any, <:SubArray{<:Any, <:Any, <:NoScalarArray}}) =
+    reshape(_unwrap_ns(x.parent), size(x))
+_unwrap_ns(x::SubArray{<:Any, <:Any, <:Base.ReshapedArray{<:Any, <:Any, <:SubArray{<:Any, <:Any, <:NoScalarArray}}}) =
+    view(reshape(_unwrap_ns(x.parent.parent), size(x.parent)), x.indices...)
 _unwrap_ns(x::Broadcast.Extruded) = Broadcast.Extruded(_unwrap_ns(x.x), x.keeps, x.defaults)
 function _unwrap_ns(bc::Broadcast.Broadcasted)
     args = map(_unwrap_ns, bc.args)
@@ -666,6 +677,23 @@ Base.copyto!(dest::NoScalarArray, bc::Broadcast.Broadcasted{<:Broadcast.Abstract
     (copyto!(dest.data, _unwrap_ns(bc)); dest)
 Base.copyto!(dest::_NSView, bc::Broadcast.Broadcasted) = (copyto!(_unwrap_ns(dest), _unwrap_ns(bc)); dest)
 Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _unwrap_ns(src)); dest)
+Base.fill!(a::NoScalarArray, v) = (fill!(a.data, v); a)
+Base.fill!(a::_NSView, v) = (fill!(_unwrap_ns(a), v); a)
+Base.zero(a::NoScalarArray) = NoScalarArray(zero(a.data))
+Base.zero(a::_NSView) = NoScalarArray(zero(_unwrap_ns(a)))
+function FiniteDiff.fast_jacobian_setindex!(
+        J::Union{NoScalarArray, _NSView}, rows::NoScalarArray, cols::NoScalarArray,
+        cv::NoScalarArray, color_i, dx::_NSWrapped)
+    Jd = _unwrap_ns(J)
+    dxd = _unwrap_ns(dx)
+    for k in eachindex(rows.data, cols.data)
+        r, c = rows.data[k], cols.data[k]
+        if cv.data[c] == color_i
+            Jd[r, c] += dxd[r]
+        end
+    end
+    nothing
+end
 
 @time @testset "Batched Jacobian tests" begin
     fcalls = Ref(0)
@@ -834,8 +862,8 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
         x_ns = NoScalarArray(copy(x))
         @test_throws ErrorException x_ns[1]
         @test_throws ErrorException (x_ns[1] = 0.0)
-        oopf_ns(X::NoScalarArray) = NoScalarArray(oopf_batch(X.data))
-        iipf_ns!(FX::NoScalarArray, X::NoScalarArray) = iipf_batch!(FX.data, X.data)
+        oopf_ns(X::_NSWrapped) = NoScalarArray(oopf_batch(_unwrap_ns(X)))
+        iipf_ns!(FX::_NSWrapped, X::_NSWrapped) = iipf_batch!(_unwrap_ns(FX), _unwrap_ns(X))
 
         for (fdtype, tol) in methods
             fcalls[] = 0
@@ -861,17 +889,19 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
         @test_throws ErrorException (x_ns .+ [1.0, 2.0])
         @test_throws ErrorException (x_ns .* BitVector([true, false]))
 
-        function stencil_ns_iip!(FX::NoScalarArray, X::NoScalarArray)
-            N = size(X.data, 1)
-            for j in axes(X.data, 2)
-                FX.data[1, j] = -2X.data[1, j] + X.data[2, j]
+        function stencil_ns_iip!(FX::_NSWrapped, X::_NSWrapped)
+            FXd = _unwrap_ns(FX)
+            Xd = _unwrap_ns(X)
+            N = size(Xd, 1)
+            for j in axes(Xd, 2)
+                FXd[1, j] = -2Xd[1, j] + Xd[2, j]
                 for i in 2:(N - 1)
-                    FX.data[i, j] = X.data[i - 1, j] - 2X.data[i, j] + X.data[i + 1, j]
+                    FXd[i, j] = Xd[i - 1, j] - 2Xd[i, j] + Xd[i + 1, j]
                 end
-                FX.data[N, j] = X.data[N - 1, j] - 2X.data[N, j]
+                FXd[N, j] = Xd[N - 1, j] - 2Xd[N, j]
             end
         end
-        stencil_ns_oop(X::NoScalarArray) = (FX = similar(X); stencil_ns_iip!(FX, X); FX)
+        stencil_ns_oop(X::_NSWrapped) = (FX = similar(X); stencil_ns_iip!(FX, X); FX)
         N_ns = 12
         xs_ns = NoScalarArray(collect(range(0.5, 2.0; length = N_ns)))
         J_ns_sp_ref = Matrix(Tridiagonal(fill(1.0, N_ns - 1), fill(-2.0, N_ns), fill(1.0, N_ns - 1)))
@@ -884,6 +914,12 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
                 colorvec = cv_cpu, sparsity = spJ_ns, jac_prototype = spJ_ns, batch = true)
             @test fcalls[] == 1 && Jo_sp isa SparseMatrixCSC && err_func(Matrix(Jo_sp), J_ns_sp_ref) < tol
 
+            # Device J + sparsity (exercises !fast_idx sparse branches in Core)
+            Jo_dev_sp = FiniteDiff.finite_difference_jacobian(
+                count_oop(stencil_ns_oop), xs_ns, fdtype;
+                colorvec = cv_cpu, sparsity = spJ_ns, jac_prototype = NoScalarArray(zeros(N_ns, N_ns)), batch = true)
+            @test Jo_dev_sp isa NoScalarArray && err_func(Array(Jo_dev_sp), J_ns_sp_ref) < tol
+
             Ji_sp = similar(spJ_ns)
             fill!(Ji_sp.nzval, 0.0)
             fcalls[] = 0
@@ -891,7 +927,56 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
                 Ji_sp, count_iip(stencil_ns_iip!), xs_ns, fdtype;
                 colorvec = cv_cpu, sparsity = spJ_ns, batch = true)
             @test fcalls[] == 1 && err_func(Matrix(Ji_sp), J_ns_sp_ref) < tol
+
+            Ji_dev_sp = NoScalarArray(zeros(N_ns, N_ns))
+            FiniteDiff.finite_difference_jacobian!(
+                Ji_dev_sp, count_iip(stencil_ns_iip!), xs_ns, fdtype;
+                colorvec = cv_cpu, sparsity = spJ_ns, batch = true)
+            @test err_func(Array(Ji_dev_sp), J_ns_sp_ref) < tol
+
+            # Host J + device FX (dense, exercises host-J/device-FX branch in Core)
+            J_host_d = zeros(2, 2)
+            FiniteDiff.finite_difference_jacobian!(J_host_d, count_iip(iipf_ns!), x_ns, fdtype; batch = true)
+            @test err_func(J_host_d, J_ref) < tol
+
+            # Host J + device DenseMatrix sparsity
+            sp_ns_dense = NoScalarArray(copy(J_ns_sp_ref))
+            J_host_sp = zeros(N_ns, N_ns)
+            FiniteDiff.finite_difference_jacobian!(
+                J_host_sp, count_iip(stencil_ns_iip!), xs_ns, fdtype;
+                colorvec = cv_cpu, sparsity = sp_ns_dense, batch = true)
+            @test err_func(J_host_sp, J_ns_sp_ref) < tol
         end
+
+        # Wrapped cache reuse with f_in (OOP, IIP device J, IIP host J)
+        f_in_ns = NoScalarArray(copy(f_in))
+        cache_ns_oop = FiniteDiff.BatchJacobianCache(x_ns, f_in_ns, Val(:forward); inplace = Val(false))
+        @test err_func(Array(FiniteDiff.finite_difference_jacobian(oopf_ns, x_ns, cache_ns_oop, f_in_ns)), J_ref) < 1e-6
+        cache_ns_iip = FiniteDiff.BatchJacobianCache(x_ns, f_in_ns, Val(:forward))
+        J_ns_d = NoScalarArray(zeros(2, 2))
+        FiniteDiff.finite_difference_jacobian!(J_ns_d, iipf_ns!, x_ns, cache_ns_iip, f_in_ns)
+        @test err_func(Array(J_ns_d), J_ref) < 1e-6
+        J_h_d = zeros(2, 2)
+        FiniteDiff.finite_difference_jacobian!(J_h_d, iipf_ns!, x_ns, cache_ns_iip, f_in_ns)
+        @test err_func(J_h_d, J_ref) < 1e-6
+
+        # 2D and view NoScalarArray with CPU colorvec + sparsity
+        x_ns_2d = NoScalarArray([1.0 2.0; 3.0 4.0])
+        sp_2d = sparse(1:4, 1:4, ones(4), 4, 4)
+        J_2d_ref = Matrix(Diagonal(2 .* vec(x_ns_2d.data)))
+        J_2d_h = zeros(4, 4)
+        FiniteDiff.finite_difference_jacobian!(
+            J_2d_h, (FX, X) -> copyto!(FX.data, X.data .^ 2), x_ns_2d, Val(:central);
+            colorvec = fill(1, 4), sparsity = sp_2d, batch = true)
+        @test err_func(J_2d_h, J_2d_ref) < 1e-8
+
+        xs_ns_big = NoScalarArray(vcat(xs_ns.data, zeros(N_ns)))
+        xs_ns_view = @view xs_ns_big[1:N_ns]
+        J_v_h = zeros(N_ns, N_ns)
+        FiniteDiff.finite_difference_jacobian!(
+            J_v_h, stencil_ns_iip!, xs_ns_view, Val(:forward);
+            colorvec = cv_cpu, sparsity = spJ_ns, batch = true)
+        @test err_func(J_v_h, J_ns_sp_ref) < 1e-6
     end
 
     @testset "Cache reuse safety and zero allocations" begin
@@ -916,6 +1001,7 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
         J_sw_ref = Diagonal(2 .* x_sw)
         sp_diag = sparse(1:3, 1:3, ones(3), 3, 3)
         sq_iip!(FX, X) = (@. FX = X^2)
+        sq_oop(X) = X .^ 2
         cache_sw = FiniteDiff.BatchJacobianCache(x_sw, x_sw, Val(:central))
         J_sw = zeros(3, 3)
         for (cv, sp) in ((1:3, nothing), (fill(1, 3), sp_diag), (1:3, nothing))
@@ -924,6 +1010,43 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
                 colorvec = cv, sparsity = sp)
             @test J_sw ≈ J_sw_ref
             @test x_sw == x_sw_orig
+        end
+
+        # epsilons validation and slicing independent of size(X, 2) == ncols_needed
+        @test_throws ArgumentError FiniteDiff.BatchJacobianCache(
+            similar(x_sw, 3, 4), similar(x_sw, 3, 4), nothing, Val(:forward))
+        @test_throws ArgumentError FiniteDiff.BatchJacobianCache(
+            similar(x_sw, 3, 6), similar(x_sw, 3, 6), nothing, Val(:central))
+        cache_fin3 = FiniteDiff.BatchJacobianCache(
+            similar(x_sw, 3, 3), similar(x_sw, 3, 3), similar(x_sw, 3), Val(:forward))
+        fill!(J_sw, 0.0)
+        FiniteDiff.finite_difference_jacobian!(J_sw, sq_iip!, x_sw, cache_fin3;
+            colorvec = [1, 2, 2], sparsity = sp_diag)
+        @test J_sw ≈ J_sw_ref
+        @test FiniteDiff.finite_difference_jacobian(sq_oop, x_sw, cache_fin3;
+            colorvec = [1, 2, 2], sparsity = sp_diag) ≈ J_sw_ref
+        cache_c1 = FiniteDiff.BatchJacobianCache(x_sw, x_sw, Val(:forward);
+            colorvec = [1, 1, 1], sparsity = sp_diag)
+        @test_throws DimensionMismatch FiniteDiff.finite_difference_jacobian!(
+            J_sw, sq_iip!, x_sw, cache_c1, sq_oop(x_sw); colorvec = [1, 2, 2], sparsity = sp_diag)
+
+        # NaN-poisoned cache reuse (dense and sparse, all fdtypes)
+        for (fdtype, tol) in methods
+            cache_d = FiniteDiff.BatchJacobianCache(x, f_in, fdtype)
+            fill!(cache_d.X, NaN)
+            fill!(cache_d.FX, NaN)
+            cache_d.epsilons !== nothing && fill!(cache_d.epsilons, NaN)
+            fill!(J, NaN)
+            FiniteDiff.finite_difference_jacobian!(J, iipf_batch!, x, cache_d)
+            @test err_func(J, J_ref) < tol
+
+            cache_sp_nan = FiniteDiff.BatchJacobianCache(x_sw, x_sw, fdtype; colorvec = fill(1, 3), sparsity = sp_diag)
+            fill!(cache_sp_nan.X, NaN)
+            fill!(cache_sp_nan.FX, NaN)
+            cache_sp_nan.epsilons !== nothing && fill!(cache_sp_nan.epsilons, NaN)
+            fill!(J_sw, NaN)
+            FiniteDiff.finite_difference_jacobian!(J_sw, sq_iip!, x_sw, cache_sp_nan)
+            @test err_func(J_sw, J_sw_ref) < tol
         end
     end
 

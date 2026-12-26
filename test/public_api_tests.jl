@@ -18,6 +18,15 @@ const PUBLIC_API = (
     end
 end
 
+@testset "BatchJacobianCache fdtype parameter matches JacobianCache" begin
+    x = [1.0, 2.0]
+    for fdtype in (Val(:forward), Val(:central), Val(:complex))
+        jc = FiniteDiff.JacobianCache(x, x, fdtype)
+        bc = FiniteDiff.BatchJacobianCache(x, x, fdtype)
+        @test typeof(bc).parameters[6] === typeof(jc).parameters[7] === fdtype
+    end
+end
+
 @static if VERSION >= v"1.11.0-DEV.469"
     @testset "Public API is marked public" begin
         for name in PUBLIC_API

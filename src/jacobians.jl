@@ -231,8 +231,10 @@ function BatchJacobianCache(
         sparsity = nothing) where {T1, T2}
     fdtype_val = fdtype isa Type ? fdtype() : fdtype
     _validate_batch_fdtype(fdtype_val, returntype)
+    epsilons === nothing && fdtype_val != Val(:complex) && throw(ArgumentError(
+        "BatchJacobianCache requires an `epsilons` vector for `fdtype = $(fdtype_val)`"))
     BatchJacobianCache{typeof(X), typeof(FX), typeof(epsilons), typeof(colorvec),
-        typeof(sparsity), typeof(fdtype_val), returntype}(
+        typeof(sparsity), fdtype_val, returntype}(
         X, FX, epsilons, colorvec, sparsity)
 end
 
@@ -257,7 +259,7 @@ function _make_batch_cache(x, m::Int, fdtype, returntype;
     epsilons = fdtype_val == Val(:complex) ?
         nothing : similar(x, float(real(eltype(x))), ncolors)
     BatchJacobianCache{typeof(X), typeof(FX), typeof(epsilons), typeof(colorvec),
-        typeof(sparsity), typeof(fdtype_val), returntype}(
+        typeof(sparsity), fdtype_val, returntype}(
         X, FX, epsilons, colorvec, sparsity)
 end
 
@@ -300,8 +302,22 @@ _is_identity_coloring(colorvec::AbstractUnitRange, n::Int) =
     first(colorvec) == 1 && last(colorvec) == n
 _is_identity_coloring(colorvec, n::Int) = false
 
+function _fast_scalar_indexing(x::AbstractArray)
+    ArrayInterface.fast_scalar_indexing(x) || return false
+    p = parent(x)
+    p === x ? true : _fast_scalar_indexing(p)
+end
+_fast_scalar_indexing(x) = ArrayInterface.fast_scalar_indexing(x)
+
+function _batch_eps_view(epsilons, ncolors::Int)
+    epsilons === nothing && return nothing
+    length(epsilons) >= ncolors || throw(DimensionMismatch(
+        "BatchJacobianCache.epsilons has length $(length(epsilons)), expected at least $ncolors"))
+    length(epsilons) == ncolors ? epsilons : @view(epsilons[1:ncolors])
+end
+
 function _to_device(template, v)
-    if !ArrayInterface.fast_scalar_indexing(template) && ArrayInterface.fast_scalar_indexing(v)
+    if !_fast_scalar_indexing(template) && _fast_scalar_indexing(v)
         src = v isa Array ? v : collect(v)
         return copyto!(similar(template, eltype(src), size(src)), src)
     end
@@ -309,15 +325,16 @@ function _to_device(template, v)
 end
 
 function _batch_sparsity_indices(sparsity)
-    if sparsity isa DenseMatrix
-        sp_host = ArrayInterface.fast_scalar_indexing(sparsity) ? sparsity : Array(sparsity)
-        return _findstructralnz(sp_host)
+    if ArrayInterface.has_sparsestruct(sparsity)
+        return ArrayInterface.findstructralnz(sparsity)
     end
-    ArrayInterface.findstructralnz(sparsity)
+    sp_host = (sparsity isa DenseMatrix && _fast_scalar_indexing(sparsity)) ?
+        sparsity : Array(sparsity)
+    _findstructralnz(sp_host)
 end
 
 function _add_batch_diag!(X, v, col_offset::Int, sign::Int = 1)
-    if ArrayInterface.fast_scalar_indexing(X)
+    if _fast_scalar_indexing(X)
         @inbounds for i in axes(X, 1)
             X[i, i + col_offset] += sign * (v isa AbstractVector ? v[i] : v)
         end
@@ -328,10 +345,9 @@ function _add_batch_diag!(X, v, col_offset::Int, sign::Int = 1)
 end
 
 function _fill_batch_inputs!(X, epsilons, x, fdtype, has_f_in::Bool,
-        colorvec, sparsity, relstep, absstep, dir)
+        colorvec, sparsity, relstep, absstep, dir, ncolors::Int = maximum(colorvec))
     vecx = _vec(x)
     n = length(vecx)
-    ncolors = maximum(colorvec)
 
     if sparsity === nothing && _is_identity_coloring(colorvec, n)
         X .= vecx
@@ -396,11 +412,10 @@ function _batch_diff!(dest, FX, eps_used, fdtype, f_in, ncolors, x)
 end
 
 function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
-        colorvec, sparsity, jac_prototype, relstep, absstep, dir) where {F}
-    ncolors = maximum(colorvec)
+        colorvec, sparsity, jac_prototype, relstep, absstep, dir, ncolors::Int = maximum(colorvec)) where {F}
     has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
     _fill_batch_inputs!(X_used, eps_used, x, fdtype, has_f_in,
-        colorvec, sparsity, relstep, absstep, dir)
+        colorvec, sparsity, relstep, absstep, dir, ncolors)
     FX = f(X_used)
 
     dF = if fdtype == Val(:forward)
@@ -420,7 +435,7 @@ function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
 
     J = jac_prototype isa Nothing ?
         zeros(eltype(dF), size(sparsity)) : zero(jac_prototype)
-    fast_idx = ArrayInterface.fast_scalar_indexing(J)
+    fast_idx = _fast_scalar_indexing(J)
     if !fast_idx
         if sparsity isa Nothing && size(J) == size(dF)
             copyto!(J, dF)
@@ -436,8 +451,8 @@ function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
             return J
         end
     end
-    dF_use = fast_idx && !ArrayInterface.fast_scalar_indexing(parent(dF)) ? Array(dF) : dF
-    cv_use = fast_idx && !ArrayInterface.fast_scalar_indexing(parent(colorvec)) ? Array(colorvec) : colorvec
+    dF_use = fast_idx && !_fast_scalar_indexing(dF) ? Array(dF) : dF
+    cv_use = fast_idx && !_fast_scalar_indexing(colorvec) ? Array(colorvec) : colorvec
     nrows, ncols = size(J)
     if sparsity isa Nothing
         @inbounds for color_i in 1:ncolors
@@ -454,16 +469,15 @@ function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
 end
 
 function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_in,
-        colorvec, sparsity, relstep, absstep, dir) where {F}
-    ncolors = maximum(colorvec)
+        colorvec, sparsity, relstep, absstep, dir, ncolors::Int = maximum(colorvec)) where {F}
     has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
     _fill_batch_inputs!(X_used, eps_used, x, fdtype, has_f_in,
-        colorvec, sparsity, relstep, absstep, dir)
+        colorvec, sparsity, relstep, absstep, dir, ncolors)
     f(FX_used, X_used)
 
-    fast_idx = ArrayInterface.fast_scalar_indexing(J)
+    fast_idx = _fast_scalar_indexing(J)
     if sparsity isa Nothing
-        if fast_idx && !ArrayInterface.fast_scalar_indexing(FX_used)
+        if fast_idx && !_fast_scalar_indexing(FX_used)
             dF = if fdtype == Val(:forward)
                 dest = has_f_in ? FX_used : @view(FX_used[:, 2:(ncolors + 1)])
                 _batch_diff!(dest, FX_used, eps_used, fdtype, f_in, ncolors, x)
@@ -484,10 +498,10 @@ function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_i
         _batch_sparsity_indices(sparsity)
     elseif _use_findstructralnz(sparsity)
         ArrayInterface.findstructralnz(sparsity)
-    elseif sparsity isa DenseMatrix
-        _findstructralnz(sparsity)
-    else
+    elseif ArrayInterface.has_sparsestruct(sparsity)
         nothing, nothing
+    else
+        _batch_sparsity_indices(sparsity)
     end
     fill_matrix!(J, false)
     sparseCSC_common_sparsity = fast_idx && _use_sparseCSC_common_sparsity(J, sparsity)
@@ -502,8 +516,8 @@ function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_i
     end
 
     if fast_idx
-        dF_use = !ArrayInterface.fast_scalar_indexing(parent(dF)) ? Array(dF) : dF
-        cv_use = !ArrayInterface.fast_scalar_indexing(parent(colorvec)) ? Array(colorvec) : colorvec
+        dF_use = !_fast_scalar_indexing(dF) ? Array(dF) : dF
+        cv_use = !_fast_scalar_indexing(colorvec) ? Array(colorvec) : colorvec
         @inbounds for color_i in 1:ncolors
             dx = @view(dF_use[:, color_i])
             if sparseCSC_common_sparsity
@@ -543,15 +557,15 @@ function finite_difference_jacobian(
         jac_prototype = nothing,
         dir = true) where {F, XType, FXType, EpsType, cType, sType, fdtype, returntype}
     ncolors = maximum(colorvec)
-    has_f_in = fdtype() == Val(:forward) && !(f_in isa Nothing)
-    ncols_needed = _batch_ncols(fdtype(), ncolors, has_f_in)
+    has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
+    ncols_needed = _batch_ncols(fdtype, ncolors, has_f_in)
+    eps_used = _batch_eps_view(cache.epsilons, ncolors)
     if size(cache.X, 2) == ncols_needed
-        return _batch_jacobian_oop(f, x, cache.X, cache.epsilons, fdtype(),
-            f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir)
+        return _batch_jacobian_oop(f, x, cache.X, eps_used, fdtype,
+            f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir, ncolors)
     elseif size(cache.X, 2) > ncols_needed
-        eps_used = cache.epsilons === nothing ? nothing : @view(cache.epsilons[1:ncolors])
         return _batch_jacobian_oop(f, x, @view(cache.X[:, 1:ncols_needed]), eps_used,
-            fdtype(), f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir)
+            fdtype, f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir, ncolors)
     else
         throw(DimensionMismatch(
             "BatchJacobianCache.X has $(size(cache.X, 2)) columns, expected at least $ncols_needed"))
@@ -579,16 +593,16 @@ function finite_difference_jacobian!(
     cache.FX === nothing && throw(ArgumentError(
         "BatchJacobianCache.FX is `nothing`; construct the cache with `inplace = Val(true)` for `finite_difference_jacobian!`"))
     ncolors = maximum(colorvec)
-    has_f_in = fdtype() == Val(:forward) && !(f_in isa Nothing)
-    ncols_needed = _batch_ncols(fdtype(), ncolors, has_f_in)
+    has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
+    ncols_needed = _batch_ncols(fdtype, ncolors, has_f_in)
+    eps_used = _batch_eps_view(cache.epsilons, ncolors)
     if size(cache.X, 2) == ncols_needed && size(cache.FX, 2) == ncols_needed
-        return _batch_jacobian_iip!(J, f, x, cache.X, cache.FX, cache.epsilons,
-            fdtype(), f_in, colorvec, sparsity, relstep, absstep, dir)
+        return _batch_jacobian_iip!(J, f, x, cache.X, cache.FX, eps_used,
+            fdtype, f_in, colorvec, sparsity, relstep, absstep, dir, ncolors)
     elseif size(cache.X, 2) >= ncols_needed && size(cache.FX, 2) >= ncols_needed
-        eps_used = cache.epsilons === nothing ? nothing : @view(cache.epsilons[1:ncolors])
         return _batch_jacobian_iip!(J, f, x, @view(cache.X[:, 1:ncols_needed]),
-            @view(cache.FX[:, 1:ncols_needed]), eps_used, fdtype(),
-            f_in, colorvec, sparsity, relstep, absstep, dir)
+            @view(cache.FX[:, 1:ncols_needed]), eps_used, fdtype,
+            f_in, colorvec, sparsity, relstep, absstep, dir, ncolors)
     else
         throw(DimensionMismatch(
             "BatchJacobianCache requires at least $ncols_needed columns; got size(X, 2) = $(size(cache.X, 2)), size(FX, 2) = $(size(cache.FX, 2))"))

@@ -223,6 +223,53 @@ gpu_stencil_oop(X::AbstractMatrix) = (FX = similar(X); gpu_stencil_iip!(FX, X); 
                 @test fcalls[] == 1 && err_func(Array(Ji_dev), J_dense_ref) < 1e-6
             end
         end
+
+        # Host J + device DenseMatrix sparsity across all fdtypes
+        for (fdtype, tol) in methods
+            J_host_sp = zeros(Float64, N, N)
+            fcalls[] = 0
+            FiniteDiff.finite_difference_jacobian!(
+                J_host_sp, count_iip(gpu_stencil_iip!), xs_cu, fdtype;
+                colorvec = cv_cpu, sparsity = spJ_cu, batch = true)
+            @test fcalls[] == 1 && err_func(J_host_sp, J_dense_ref) < tol
+        end
+
+        # Non-contiguous device J view + sparsity, strided device x view + CPU colorvec,
+        # and non-contiguous cache.X view
+        J_big = CUDA.zeros(Float64, N + 2, N + 2)
+        J_view = @view J_big[2:(N + 1), 2:(N + 1)]
+        FiniteDiff.finite_difference_jacobian!(
+            J_view, gpu_stencil_iip!, xs_cu, Val(:forward);
+            colorvec = cv_cpu, sparsity = spJ, batch = true)
+        @test err_func(Array(J_view), J_dense_ref) < 1e-6
+
+        xs_big = CUDA.zeros(Float64, 2 * N)
+        copyto!(@view(xs_big[1:2:(2 * N)]), xs_cu)
+        xs_strided = @view xs_big[1:2:(2 * N)]
+        J_strided = CUDA.zeros(Float64, N, N)
+        FiniteDiff.finite_difference_jacobian!(
+            J_strided, gpu_stencil_iip!, xs_strided, Val(:forward);
+            colorvec = cv_cpu, sparsity = spJ, batch = true)
+        @test err_func(Array(J_strided), J_dense_ref) < 1e-6
+
+        X_big = CUDA.zeros(Float64, 4, 6)
+        FX_big = CUDA.zeros(Float64, 4, 6)
+        cache_nc = FiniteDiff.BatchJacobianCache(
+            @view(X_big[1:2, 1:4]), @view(FX_big[1:2, 1:4]), similar(x_cu, 2), Val(:central))
+        J_nc = CUDA.zeros(Float64, 2, 2)
+        FiniteDiff.finite_difference_jacobian!(J_nc, gpu_dense_iip!, x_cu, cache_nc)
+        @test err_func(Array(J_nc), J_ref) < 1e-8
+
+        # Forward cache built with (x, f_in) reused with f_in (OOP, IIP device J, IIP host J)
+        cache_fin_reuse_oop = FiniteDiff.BatchJacobianCache(x_cu, f_in_cu, Val(:forward); inplace = Val(false))
+        @test err_func(Array(FiniteDiff.finite_difference_jacobian(gpu_dense_oop, x_cu, cache_fin_reuse_oop, f_in_cu)), J_ref) < 1e-6
+        cache_fin_reuse_iip = FiniteDiff.BatchJacobianCache(x_cu, f_in_cu, Val(:forward))
+        J_dev_r = CUDA.zeros(Float64, 2, 2)
+        FiniteDiff.finite_difference_jacobian!(J_dev_r, gpu_dense_iip!, x_cu, cache_fin_reuse_iip, f_in_cu)
+        @test err_func(Array(J_dev_r), J_ref) < 1e-6
+        J_host_r = zeros(Float64, 2, 2)
+        FiniteDiff.finite_difference_jacobian!(J_host_r, gpu_dense_iip!, x_cu, cache_fin_reuse_iip, f_in_cu)
+        @test err_func(J_host_r, J_ref) < 1e-6
     end
 
     @testset "Cache reuse across coloring and sparsity changes" begin
