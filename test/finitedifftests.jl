@@ -867,6 +867,22 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
             @test err_func(J, J_ref) < tol
             @test measure_iip_allocs(J, iipf_batch!, x, cache) == 0
         end
+
+        # Reusing one cache across coloring/sparsity changes leaves x untouched.
+        x_sw = [1.0, 2.0, 3.0]
+        x_sw_orig = copy(x_sw)
+        J_sw_ref = Diagonal(2 .* x_sw)
+        sp_diag = sparse(1:3, 1:3, ones(3), 3, 3)
+        sq_iip!(FX, X) = (@. FX = X^2)
+        cache_sw = FiniteDiff.BatchJacobianCache(x_sw, x_sw, Val(:central))
+        J_sw = zeros(3, 3)
+        for (cv, sp) in ((1:3, nothing), (fill(1, 3), sp_diag), (1:3, nothing))
+            fill!(J_sw, 0.0)
+            FiniteDiff.finite_difference_jacobian!(J_sw, sq_iip!, x_sw, cache_sw;
+                colorvec = cv, sparsity = sp)
+            @test J_sw ≈ J_sw_ref
+            @test x_sw == x_sw_orig
+        end
     end
 
     @testset "Matrix x, SVector x, and dir = -1" begin

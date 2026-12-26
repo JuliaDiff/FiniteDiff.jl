@@ -333,11 +333,18 @@ function _fill_batch_inputs!(X, epsilons, x, fdtype, has_f_in::Bool,
     end
 
     vec_colorvec = _vec(colorvec)
+    dev_colorvec = if !ArrayInterface.fast_scalar_indexing(vecx) &&
+                      ArrayInterface.fast_scalar_indexing(vec_colorvec)
+        src = vec_colorvec isa Array ? vec_colorvec : collect(vec_colorvec)
+        copyto!(similar(vecx, eltype(src), size(src)), src)
+    else
+        vec_colorvec
+    end
     if fdtype == Val(:complex)
         step = im * eps(real(eltype(x)))
         for color_i in 1:ncolors
             col = view(X, :, color_i)
-            mask = vec_colorvec .== color_i
+            mask = dev_colorvec .== color_i
             @. col = vecx + step * mask
         end
         return nothing
@@ -348,7 +355,7 @@ function _fill_batch_inputs!(X, epsilons, x, fdtype, has_f_in::Bool,
     col_offset == 1 && (view(X, :, 1) .= vecx)
     eps_cpu = Vector{float(real(eltype(vecx)))}(undef, ncolors)
     for color_i in 1:ncolors
-        mask = vec_colorvec .== color_i
+        mask = dev_colorvec .== color_i
         epsilon_c = compute_epsilon(fdtype, sqrt(norm(vecx .* mask)), relstep, absstep, dir)
         eps_cpu[color_i] = epsilon_c
         col = view(X, :, color_i + col_offset)
@@ -404,17 +411,20 @@ function _batch_jacobian_oop(f::F, x, X_used, eps_used, fdtype, f_in,
 
     J = jac_prototype isa Nothing ?
         zeros(eltype(dF), size(sparsity)) : zero(jac_prototype)
+    fast_idx = ArrayInterface.fast_scalar_indexing(J)
+    dF_use = fast_idx && !ArrayInterface.fast_scalar_indexing(dF) ? Array(dF) : dF
+    cv_use = fast_idx && !ArrayInterface.fast_scalar_indexing(colorvec) ? Array(colorvec) : colorvec
     nrows, ncols = size(J)
     if sparsity isa Nothing
         @inbounds for color_i in 1:ncolors
-            J = J + _make_Ji(J, eltype(x), @view(dF[:, color_i]), color_i, nrows, ncols)
+            J = J + _make_Ji(J, eltype(x), @view(dF_use[:, color_i]), color_i, nrows, ncols)
         end
     else
         rows_index, cols_index = sparsity isa DenseMatrix ?
             _findstructralnz(sparsity) : ArrayInterface.findstructralnz(sparsity)
         @inbounds for color_i in 1:ncolors
-            J = J + _make_Ji(J, rows_index, cols_index, @view(dF[:, color_i]),
-                colorvec, color_i, nrows, ncols)
+            J = J + _make_Ji(J, rows_index, cols_index, @view(dF_use[:, color_i]),
+                cv_use, color_i, nrows, ncols)
         end
     end
     J
@@ -444,7 +454,7 @@ function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_i
     end
     fill_matrix!(J, false)
     sparseCSC_common_sparsity = _use_sparseCSC_common_sparsity(J, sparsity)
-    fast_idx = ArrayInterface.fast_scalar_indexing(X_used)
+    fast_idx = ArrayInterface.fast_scalar_indexing(J)
 
     dF = if fdtype == Val(:forward)
         dest = has_f_in ? FX_used : @view(FX_used[:, 2:(ncolors + 1)])
@@ -454,15 +464,17 @@ function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_i
     else # Val(:complex)
         imag.(FX_used) ./ eps(real(eltype(x)))
     end
+    dF_use = fast_idx && !ArrayInterface.fast_scalar_indexing(dF) ? Array(dF) : dF
+    cv_use = fast_idx && !ArrayInterface.fast_scalar_indexing(colorvec) ? Array(colorvec) : colorvec
 
     @inbounds for color_i in 1:ncolors
-        dx = @view(dF[:, color_i])
+        dx = @view(dF_use[:, color_i])
         if fast_idx
             if sparseCSC_common_sparsity
-                _colorediteration!(J, dx, colorvec, color_i, n)
+                _colorediteration!(J, dx, cv_use, color_i, n)
             else
                 _colorediteration!(J, sparsity, rows_index, cols_index, dx,
-                    colorvec, color_i, n)
+                    cv_use, color_i, n)
             end
         else
             fast_jacobian_setindex!(J, rows_index, cols_index, _color, color_i, dx)
