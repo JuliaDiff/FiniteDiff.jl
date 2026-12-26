@@ -679,17 +679,21 @@ Base.copyto!(dest::_NSView, bc::Broadcast.Broadcasted) = (copyto!(_unwrap_ns(des
 Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _unwrap_ns(src)); dest)
 Base.fill!(a::NoScalarArray, v) = (fill!(a.data, v); a)
 Base.fill!(a::_NSView, v) = (fill!(_unwrap_ns(a), v); a)
+Base.sum!(dst::Base.ReshapedArray{<:Any, <:Any, <:Union{NoScalarArray, _NSView}}, src::_NSWrapped) =
+    (sum!(reshape(_unwrap_ns(dst.parent), size(dst)), _unwrap_ns(src)); dst)
 Base.zero(a::NoScalarArray) = NoScalarArray(zero(a.data))
 Base.zero(a::_NSView) = NoScalarArray(zero(_unwrap_ns(a)))
-function FiniteDiff.fast_jacobian_setindex!(
-        J::Union{NoScalarArray, _NSView}, rows::NoScalarArray, cols::NoScalarArray,
-        cv::NoScalarArray, color_i, dx::_NSWrapped)
+function FiniteDiff._batch_decompress_gpu!(
+        J::Union{NoScalarArray, _NSView}, sparsity, dF::_NSWrapped,
+        rows::NoScalarArray, cols::NoScalarArray, cv::NoScalarArray)
     Jd = _unwrap_ns(J)
-    dxd = _unwrap_ns(dx)
+    fill!(Jd, false)
+    dFd = _unwrap_ns(dF)
     for k in eachindex(rows.data, cols.data)
-        r, c = rows.data[k], cols.data[k]
-        if cv.data[c] == color_i
-            Jd[r, c] += dxd[r]
+        c = cv.data[cols.data[k]]
+        if c > 0
+            r = rows.data[k]
+            Jd[r, cols.data[k]] = dFd[r, c]
         end
     end
     nothing
@@ -945,6 +949,13 @@ end
             FiniteDiff.finite_difference_jacobian!(J_host_sub, count_iip(iipf_ns!), x_ns, fdtype; batch = true)
             @test err_func(J_host_sub, J_ref) < tol
 
+            # Wrongly shaped larger host J throws DimensionMismatch
+            @test_throws DimensionMismatch FiniteDiff.finite_difference_jacobian!(
+                zeros(2, 4), count_iip(iipf_ns!), x_ns, fdtype; batch = true)
+            cache_ns_22 = FiniteDiff.BatchJacobianCache(x_ns, x_ns, fdtype)
+            @test_throws DimensionMismatch FiniteDiff.finite_difference_jacobian!(
+                zeros(4, 2), count_iip(iipf_ns!), x_ns, cache_ns_22)
+
             # Host J + device DenseMatrix sparsity
             sp_ns_dense = NoScalarArray(copy(J_ns_sp_ref))
             J_host_sp = zeros(N_ns, N_ns)
@@ -1058,6 +1069,12 @@ end
             fill!(J_sw, NaN)
             FiniteDiff.finite_difference_jacobian!(J_sw, sq_iip!, x_sw, cache_sp_nan)
             @test err_func(J_sw, J_sw_ref) < tol
+
+            # Zero allocations for CPU cached colored sparse batched Jacobian
+            J_sp_alloc = similar(sp_diag)
+            cache_sp_alloc = FiniteDiff.BatchJacobianCache(x_sw, x_sw, fdtype;
+                colorvec = fill(1, 3), sparsity = sp_diag)
+            @test measure_iip_allocs(J_sp_alloc, sq_iip!, x_sw, cache_sp_alloc) == 0
         end
     end
 

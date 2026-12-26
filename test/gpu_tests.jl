@@ -276,6 +276,116 @@ gpu_stencil_oop(X::AbstractMatrix) = (FX = similar(X); gpu_stencil_iip!(FX, X); 
         J_host_r = zeros(Float64, 2, 2)
         FiniteDiff.finite_difference_jacobian!(J_host_r, gpu_dense_iip!, x_cu, cache_fin_reuse_iip, f_in_cu)
         @test err_func(J_host_r, J_ref) < 1e-6
+
+        # Wrongly shaped host J throws DimensionMismatch
+        @test_throws DimensionMismatch FiniteDiff.finite_difference_jacobian!(
+            zeros(Float64, 2, 4), gpu_dense_iip!, x_cu, Val(:forward); batch = true)
+    end
+
+    @testset "CuSparseMatrixCSC batched Jacobians" begin
+        N = 12
+        xs_cpu = collect(range(0.5, 2.0; length = N))
+        xs_cu = CuArray(xs_cpu)
+        f_in_st_cu = gpu_stencil_oop(reshape(xs_cu, N, 1))[:, 1]
+        J_dense_ref = Matrix(Tridiagonal(fill(1.0, N - 1), fill(-2.0, N), fill(1.0, N - 1)))
+        spJ = sparse(J_dense_ref)
+        spJ_cusp = CUDA.CUSPARSE.CuSparseMatrixCSC(spJ)
+        cv_cpu = repeat(1:3, N ÷ 3)
+        cv_cu = CuArray(cv_cpu)
+
+        for (cv_label, cv) in (("cpu colorvec", cv_cpu), ("gpu colorvec", cv_cu))
+            @testset "$cv_label" begin
+                for (fdtype, tol) in methods
+                    # OOP -> CuSparseMatrixCSC
+                    fcalls[] = 0
+                    Jo = FiniteDiff.finite_difference_jacobian(
+                        count_oop(gpu_stencil_oop), xs_cu, fdtype;
+                        colorvec = cv, sparsity = spJ_cusp, jac_prototype = spJ_cusp, batch = true)
+                    @test fcalls[] == 1 && Jo isa CUDA.CUSPARSE.CuSparseMatrixCSC &&
+                        err_func(Array(SparseArrays.nonzeros(Jo)), spJ.nzval) < tol
+
+                    # IIP cache-less without explicit sparsity (inferred from CuSparseMatrixCSC)
+                    Ji = CUDA.CUSPARSE.CuSparseMatrixCSC(spJ)
+                    fill!(SparseArrays.nonzeros(Ji), 0.0)
+                    fcalls[] = 0
+                    FiniteDiff.finite_difference_jacobian!(
+                        Ji, count_iip(gpu_stencil_iip!), xs_cu, fdtype;
+                        colorvec = cv, batch = true)
+                    @test fcalls[] == 1 && err_func(Array(SparseArrays.nonzeros(Ji)), spJ.nzval) < tol
+
+                    # IIP cached with NaN poisoning
+                    cache_cu = FiniteDiff.BatchJacobianCache(xs_cu, xs_cu, fdtype;
+                        colorvec = cv, sparsity = spJ_cusp)
+                    fill!(cache_cu.X, NaN)
+                    fill!(cache_cu.FX, NaN)
+                    cache_cu.epsilons !== nothing && fill!(cache_cu.epsilons, NaN)
+                    fill!(SparseArrays.nonzeros(Ji), NaN)
+                    fcalls[] = 0
+                    FiniteDiff.finite_difference_jacobian!(
+                        Ji, count_iip(gpu_stencil_iip!), xs_cu, cache_cu)
+                    @test fcalls[] == 1 && err_func(Array(SparseArrays.nonzeros(Ji)), spJ.nzval) < tol
+                end
+
+                # Forward with precomputed f_in
+                cache_cu_fin = FiniteDiff.BatchJacobianCache(
+                    similar(xs_cu, N, 3), similar(xs_cu, N, 3), similar(xs_cu, 3), Val(:forward);
+                    colorvec = cv, sparsity = spJ_cusp)
+                Ji_fin = CUDA.CUSPARSE.CuSparseMatrixCSC(spJ)
+                fill!(SparseArrays.nonzeros(Ji_fin), 0.0)
+                fcalls[] = 0
+                FiniteDiff.finite_difference_jacobian!(
+                    Ji_fin, count_iip(gpu_stencil_iip!), xs_cu, cache_cu_fin, f_in_st_cu)
+                @test fcalls[] == 1 && err_func(Array(SparseArrays.nonzeros(Ji_fin)), spJ.nzval) < 1e-6
+            end
+        end
+
+        # Block-diagonal BatchSolve-style sparsity into CuSparseMatrixCSC
+        nx, nlanes = 8, 16
+        I_bd = Vector{Int}(undef, nx * nx * nlanes)
+        J_bd = Vector{Int}(undef, nx * nx * nlanes)
+        k = 1
+        for lane in 1:nlanes
+            off = (lane - 1) * nx
+            for c in 1:nx, r in 1:nx
+                I_bd[k] = off + r
+                J_bd[k] = off + c
+                k += 1
+            end
+        end
+        sp_bd = sparse(I_bd, J_bd, ones(Float64, length(I_bd)), nx * nlanes, nx * nlanes)
+        J_bd_cusp = CUDA.CUSPARSE.CuSparseMatrixCSC(sp_bd)
+        x_bd_cpu = collect(range(-1.0, 1.5; length = nx * nlanes))
+        x_bd_cu = CuArray(x_bd_cpu)
+        cv_bd_cu = CuArray(repeat(1:nx, nlanes))
+        function bd_nl_iip!(FX, X)
+            Xm = reshape(X, nx, nlanes, size(X, 2))
+            Ym = reshape(FX, nx, nlanes, size(FX, 2))
+            @. Ym = Xm^2 + 0.5 * sin(Xm)
+            y_lo = @view Ym[1:(nx - 1), :, :]
+            x_hi = @view Xm[2:nx, :, :]
+            y_hi = @view Ym[2:nx, :, :]
+            x_lo = @view Xm[1:(nx - 1), :, :]
+            @. y_lo += 0.3 * x_hi
+            @. y_hi -= 0.2 * x_lo * x_hi
+            nothing
+        end
+        x_bd_mat = reshape(x_bd_cpu, nx, nlanes)
+        J_bd_ref = similar(sp_bd)
+        fill!(J_bd_ref.nzval, 0.0)
+        for lane in 1:nlanes, c in 1:nx, r in 1:nx
+            val = 0.0
+            if r == c
+                val += 2.0 * x_bd_mat[r, lane] + 0.5 * cos(x_bd_mat[r, lane])
+                r > 1 && (val -= 0.2 * x_bd_mat[r - 1, lane])
+            end
+            c == r + 1 && (val += 0.3)
+            c == r - 1 && (val -= 0.2 * x_bd_mat[r, lane])
+            J_bd_ref[(lane - 1) * nx + r, (lane - 1) * nx + c] = val
+        end
+        cache_bd = FiniteDiff.BatchJacobianCache(x_bd_cu, x_bd_cu, Val(:central);
+            colorvec = cv_bd_cu, sparsity = J_bd_cusp)
+        FiniteDiff.finite_difference_jacobian!(J_bd_cusp, bd_nl_iip!, x_bd_cu, cache_bd)
+        @test err_func(Array(SparseArrays.nonzeros(J_bd_cusp)), J_bd_ref.nzval) < 1e-8
     end
 
     @testset "Cache reuse across coloring and sparsity changes" begin
