@@ -156,6 +156,13 @@ for method in [Val(:forward), Val(:central), Val(:complex)]
     @test fcalls == maximum(colorvec) + 1
   end
   @test isapprox(J_nonsquare2, J_nonsquare1; rtol=1e-6)
+
+  J_uncached = similar(sparsity)
+  cached_calls = fcalls
+  global fcalls = 0
+  FiniteDiff.finite_difference_jacobian!(J_uncached, f_nonsquare!, x0, method; sparsity, colorvec)
+  @test fcalls == cached_calls
+  @test isapprox(J_uncached, J_nonsquare1; rtol=1e-6)
 end
 
 ## Non-sparse prototype 

@@ -461,13 +461,16 @@ function finite_difference_jacobian!(J,
         absstep = relstep,
         colorvec = 1:length(x),
         sparsity = ArrayInterface.has_sparsestruct(J) ? J : nothing)
-    if f_in isa Nothing && fdtype == Val(:forward)
-        if size(J, 1) == length(x)
-            fx = zero(x)
+    fdtype isa Type && (fdtype = fdtype())
+    if f_in isa Nothing && (fdtype == Val(:forward) || size(J, 1) != length(x))
+        fx = if size(J, 1) == length(x)
+            zero(x)
         else
-            fx = zeros(returntype, size(J, 1))
+            fill!(similar(x, returntype, size(J, 1)), zero(returntype))
         end
-        f(fx, x)
+        if fdtype == Val(:forward)
+            f(fx, x)
+        end
         cache = JacobianCache(x, fx, fdtype, returntype)
     elseif f_in isa Nothing
         cache = JacobianCache(x, fdtype, returntype)
