@@ -23,7 +23,7 @@ end
     for fdtype in (Val(:forward), Val(:central), Val(:complex))
         jc = FiniteDiff.JacobianCache(x, x, fdtype)
         bc = FiniteDiff.BatchJacobianCache(x, x, fdtype)
-        @test typeof(bc).parameters[6] === typeof(jc).parameters[7] === fdtype
+        @test typeof(bc).parameters[7] === typeof(jc).parameters[7] === fdtype
     end
 end
 
