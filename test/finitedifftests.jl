@@ -632,18 +632,24 @@ Base.setindex!(::NoScalarArray, v, ::Vararg{Int}) = error("scalar indexing disal
 Base.similar(a::NoScalarArray, ::Type{T}, dims::Dims) where {T} = NoScalarArray(similar(a.data, T, dims))
 Base.copy(a::NoScalarArray) = NoScalarArray(copy(a.data))
 Base.Array(a::NoScalarArray) = Array(a.data)
+Base.Array(a::_NSView) = Array(_unwrap_ns(a))
 Base.copyto!(dest::NoScalarArray, src::AbstractArray) = (copyto!(dest.data, src); dest)
 Base.copyto!(dest::NoScalarArray, src::NoScalarArray) = (copyto!(dest.data, src.data); dest)
+Base.copyto!(dest::Array, src::NoScalarArray) = (copyto!(dest, src.data); dest)
+LinearAlgebra.norm(a::NoScalarArray) = norm(a.data)
 Base.BroadcastStyle(::Type{<:_NSWrapped}) = Broadcast.ArrayStyle{NoScalarArray}()
 Base.BroadcastStyle(::Broadcast.ArrayStyle{NoScalarArray}, ::Broadcast.DefaultArrayStyle) = Broadcast.ArrayStyle{NoScalarArray}()
 Base.BroadcastStyle(::Broadcast.DefaultArrayStyle, ::Broadcast.ArrayStyle{NoScalarArray}) = Broadcast.ArrayStyle{NoScalarArray}()
 Base.similar(bc::Broadcast.Broadcasted{Broadcast.ArrayStyle{NoScalarArray}}, ::Type{T}) where {T} =
     NoScalarArray(similar(Array{T}, axes(bc)))
-Base.copy(bc::Broadcast.Broadcasted{Broadcast.ArrayStyle{NoScalarArray}}) =
-    NoScalarArray(copy(_unwrap_ns(bc)))
+Base.copy(bc::Broadcast.Broadcasted{Broadcast.ArrayStyle{NoScalarArray}}) = begin
+    res = copy(_unwrap_ns(bc))
+    NoScalarArray(res isa Array ? res : Array(res))
+end
 ArrayInterface.fast_scalar_indexing(::Type{<:NoScalarArray}) = false
 
 _unwrap_ns(x) = x
+_unwrap_ns(::Union{Array, BitArray}) = error("mixed host/device broadcast disallowed")
 _unwrap_ns(x::NoScalarArray) = x.data
 _unwrap_ns(x::Transpose{<:Any, <:NoScalarArray}) = transpose(x.parent.data)
 _unwrap_ns(x::Base.ReshapedArray{<:Any, <:Any, <:NoScalarArray}) = reshape(x.parent.data, size(x))
@@ -849,6 +855,42 @@ Base.copyto!(dest::_NSView, src::AbstractArray) = (copyto!(_unwrap_ns(dest), _un
             J_ns .= 0; fcalls[] = 0
             FiniteDiff.finite_difference_jacobian!(J_ns, count_iip(iipf_ns!), x_ns, cache_iip)
             @test fcalls[] == 1 && err_func(Array(J_ns), J_ref) < tol
+        end
+
+        # Verify mixed host/device broadcasts are rejected and colored sparse batch avoids them.
+        @test_throws ErrorException (x_ns .+ [1.0, 2.0])
+        @test_throws ErrorException (x_ns .* BitVector([true, false]))
+
+        function stencil_ns_iip!(FX::NoScalarArray, X::NoScalarArray)
+            N = size(X.data, 1)
+            for j in axes(X.data, 2)
+                FX.data[1, j] = -2X.data[1, j] + X.data[2, j]
+                for i in 2:(N - 1)
+                    FX.data[i, j] = X.data[i - 1, j] - 2X.data[i, j] + X.data[i + 1, j]
+                end
+                FX.data[N, j] = X.data[N - 1, j] - 2X.data[N, j]
+            end
+        end
+        stencil_ns_oop(X::NoScalarArray) = (FX = similar(X); stencil_ns_iip!(FX, X); FX)
+        N_ns = 12
+        xs_ns = NoScalarArray(collect(range(0.5, 2.0; length = N_ns)))
+        J_ns_sp_ref = Matrix(Tridiagonal(fill(1.0, N_ns - 1), fill(-2.0, N_ns), fill(1.0, N_ns - 1)))
+        spJ_ns = sparse(J_ns_sp_ref)
+        cv_cpu = repeat(1:3, N_ns ÷ 3)
+        for (fdtype, tol) in methods
+            fcalls[] = 0
+            Jo_sp = FiniteDiff.finite_difference_jacobian(
+                count_oop(stencil_ns_oop), xs_ns, fdtype;
+                colorvec = cv_cpu, sparsity = spJ_ns, jac_prototype = spJ_ns, batch = true)
+            @test fcalls[] == 1 && Jo_sp isa SparseMatrixCSC && err_func(Matrix(Jo_sp), J_ns_sp_ref) < tol
+
+            Ji_sp = similar(spJ_ns)
+            fill!(Ji_sp.nzval, 0.0)
+            fcalls[] = 0
+            FiniteDiff.finite_difference_jacobian!(
+                Ji_sp, count_iip(stencil_ns_iip!), xs_ns, fdtype;
+                colorvec = cv_cpu, sparsity = spJ_ns, batch = true)
+            @test fcalls[] == 1 && err_func(Matrix(Ji_sp), J_ns_sp_ref) < tol
         end
     end
 
