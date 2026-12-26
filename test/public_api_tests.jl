@@ -9,12 +9,21 @@ const PUBLIC_API = (
     :finite_difference_jacobian, :finite_difference_jacobian!,
     :finite_difference_hessian, :finite_difference_hessian!,
     :finite_difference_jvp, :finite_difference_jvp!,
-    :DerivativeCache, :GradientCache, :JacobianCache, :HessianCache, :JVPCache,
+    :DerivativeCache, :GradientCache, :JacobianCache, :BatchJacobianCache, :HessianCache, :JVPCache,
 )
 
 @testset "Public API is defined" begin
     for name in PUBLIC_API
         @test isdefined(FiniteDiff, name)
+    end
+end
+
+@testset "BatchJacobianCache fdtype parameter matches JacobianCache" begin
+    x = [1.0, 2.0]
+    for fdtype in (Val(:forward), Val(:central), Val(:complex))
+        jc = FiniteDiff.JacobianCache(x, x, fdtype)
+        bc = FiniteDiff.BatchJacobianCache(x, x, fdtype)
+        @test typeof(bc).parameters[6] === typeof(jc).parameters[7] === fdtype
     end
 end
 

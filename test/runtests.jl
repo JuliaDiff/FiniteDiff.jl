@@ -11,6 +11,12 @@ function activate_downstream_env()
     Pkg.instantiate()
 end
 
+function activate_gpu_env()
+    Pkg.activate("gpu")
+    Pkg.develop(PackageSpec(path=dirname(@__DIR__)))
+    Pkg.instantiate()
+end
+
 @time begin
 
 if GROUP == "All" || GROUP == "Core"
@@ -28,6 +34,11 @@ if GROUP == "All" || GROUP == "Downstream"
     import OrdinaryDiffEq
     @time @safetestset "OrdinaryDiffEq Tridiagonal" begin include("downstream/ordinarydiffeq_tridiagonal_solve.jl") end
   end
+end
+
+if GROUP == "GPU"
+  activate_gpu_env()
+  @time @safetestset "GPU Batched Jacobian Tests" begin include("gpu_tests.jl") end
 end
 
 end

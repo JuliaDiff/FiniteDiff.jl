@@ -152,7 +152,7 @@ include("jvp.jl")
         :finite_difference_jacobian, :finite_difference_jacobian!,
         :finite_difference_hessian, :finite_difference_hessian!,
         :finite_difference_jvp, :finite_difference_jvp!,
-        :DerivativeCache, :GradientCache, :JacobianCache, :HessianCache, :JVPCache))
+        :DerivativeCache, :GradientCache, :JacobianCache, :BatchJacobianCache, :HessianCache, :JVPCache))
 end
 
 end # module
