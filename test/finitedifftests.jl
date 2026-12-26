@@ -939,6 +939,12 @@ end
             FiniteDiff.finite_difference_jacobian!(J_host_d, count_iip(iipf_ns!), x_ns, fdtype; batch = true)
             @test err_func(J_host_d, J_ref) < tol
 
+            # Host SubArray J + device FX (dense)
+            J_host_big = zeros(4, 4)
+            J_host_sub = @view J_host_big[1:2, 1:2]
+            FiniteDiff.finite_difference_jacobian!(J_host_sub, count_iip(iipf_ns!), x_ns, fdtype; batch = true)
+            @test err_func(J_host_sub, J_ref) < tol
+
             # Host J + device DenseMatrix sparsity
             sp_ns_dense = NoScalarArray(copy(J_ns_sp_ref))
             J_host_sp = zeros(N_ns, N_ns)
@@ -1029,6 +1035,11 @@ end
             colorvec = [1, 1, 1], sparsity = sp_diag)
         @test_throws DimensionMismatch FiniteDiff.finite_difference_jacobian!(
             J_sw, sq_iip!, x_sw, cache_c1, sq_oop(x_sw); colorvec = [1, 2, 2], sparsity = sp_diag)
+        cache_cx_eps = FiniteDiff.BatchJacobianCache(
+            zeros(ComplexF64, 3, 3), zeros(ComplexF64, 3, 3), zeros(1), Val(:complex))
+        fill!(J_sw, 0.0)
+        FiniteDiff.finite_difference_jacobian!(J_sw, sq_iip!, x_sw, cache_cx_eps)
+        @test J_sw ≈ J_sw_ref
 
         # NaN-poisoned cache reuse (dense and sparse, all fdtypes)
         for (fdtype, tol) in methods

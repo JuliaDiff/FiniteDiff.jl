@@ -486,7 +486,7 @@ function _batch_jacobian_iip!(J, f::F, x, X_used, FX_used, eps_used, fdtype, f_i
             else # Val(:complex)
                 imag.(FX_used) ./ eps(real(eltype(x)))
             end
-            copyto!(J, dF)
+            copyto!(J, J isa Array ? dF : Array(dF))
         else
             _batch_diff!(J, FX_used, eps_used, fdtype, f_in, ncolors, x)
         end
@@ -559,7 +559,7 @@ function finite_difference_jacobian(
     ncolors = maximum(colorvec)
     has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
     ncols_needed = _batch_ncols(fdtype, ncolors, has_f_in)
-    eps_used = _batch_eps_view(cache.epsilons, ncolors)
+    eps_used = fdtype == Val(:complex) ? nothing : _batch_eps_view(cache.epsilons, ncolors)
     if size(cache.X, 2) == ncols_needed
         return _batch_jacobian_oop(f, x, cache.X, eps_used, fdtype,
             f_in, colorvec, sparsity, jac_prototype, relstep, absstep, dir, ncolors)
@@ -595,7 +595,7 @@ function finite_difference_jacobian!(
     ncolors = maximum(colorvec)
     has_f_in = fdtype == Val(:forward) && !(f_in isa Nothing)
     ncols_needed = _batch_ncols(fdtype, ncolors, has_f_in)
-    eps_used = _batch_eps_view(cache.epsilons, ncolors)
+    eps_used = fdtype == Val(:complex) ? nothing : _batch_eps_view(cache.epsilons, ncolors)
     if size(cache.X, 2) == ncols_needed && size(cache.FX, 2) == ncols_needed
         return _batch_jacobian_iip!(J, f, x, cache.X, cache.FX, eps_used,
             fdtype, f_in, colorvec, sparsity, relstep, absstep, dir, ncolors)

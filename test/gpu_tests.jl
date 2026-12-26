@@ -84,11 +84,17 @@ gpu_stencil_oop(X::AbstractMatrix) = (FX = similar(X); gpu_stencil_iip!(FX, X); 
             FiniteDiff.finite_difference_jacobian!(J_dev, count_iip(gpu_dense_iip!), x_cu, cache_iip)
             @test fcalls[] == 1 && err_func(Array(J_dev), J_ref) < tol
 
-            # Host result storage (Matrix)
+            # Host result storage (Matrix and SubArray)
             J_host = zeros(Float64, 2, 2)
             fcalls[] = 0
             FiniteDiff.finite_difference_jacobian!(J_host, count_iip(gpu_dense_iip!), x_cu, fdtype; batch = true)
             @test fcalls[] == 1 && err_func(J_host, J_ref) < tol
+
+            J_host_big = zeros(Float64, 4, 4)
+            J_host_sub = @view J_host_big[1:2, 1:2]
+            fcalls[] = 0
+            FiniteDiff.finite_difference_jacobian!(J_host_sub, count_iip(gpu_dense_iip!), x_cu, fdtype; batch = true)
+            @test fcalls[] == 1 && err_func(J_host_sub, J_ref) < tol
 
             fill!(J_host, 0.0)
             fcalls[] = 0
