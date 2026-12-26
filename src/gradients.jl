@@ -317,6 +317,8 @@ function finite_difference_gradient!(
     end
     copyto!(c1, x)
     if fdtype == Val(:forward)
+        isempty(x) && return df
+        fx0 = fx === nothing ? f(x) : fx
         @inbounds for i in eachindex(x)
             if ArrayInterface.fast_scalar_indexing(c2)
                 epsilon = ArrayInterface.allowed_getindex(c2, i) * dir
@@ -326,20 +328,11 @@ function finite_difference_gradient!(
             end
             c1_old = ArrayInterface.allowed_getindex(c1, i)
             ArrayInterface.allowed_setindex!(c1, c1_old + epsilon, i)
-            if typeof(fx) != Nothing
-                dfi = (f(c1) - fx) / epsilon
-            else
-                fx0 = f(x)
-                dfi = (f(c1) - fx0) / epsilon
-            end
+            dfi = (f(c1) - fx0) / epsilon
             df_tmp = real(dfi)
             if eltype(df) <: Complex
                 ArrayInterface.allowed_setindex!(c1, c1_old + im * epsilon, i)
-                if typeof(fx) != Nothing
-                    dfi = (f(c1) - fx) / (im * epsilon)
-                else
-                    dfi = (f(c1) - fx0) / (im * epsilon)
-                end
+                dfi = (f(c1) - fx0) / (im * epsilon)
                 ArrayInterface.allowed_setindex!(c1, c1_old, i)
                 ArrayInterface.allowed_setindex!(df, df_tmp - im * imag(dfi), i)
             else

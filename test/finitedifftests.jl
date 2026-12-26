@@ -171,6 +171,34 @@ end
 =#
 
 # Gradient tests
+
+@testset "Generic forward gradients evaluate the baseline once" begin
+    for T in (Float32, Float64, ComplexF64)
+        x = reshape(T[1, -2, 3, -4], 2, 2)
+        T <: Complex && (x .+= im)
+        calls = Ref(0)
+        f = y -> (calls[] += 1; sum(abs2, y))
+        perturbations = length(x) * (T <: Complex ? 2 : 1)
+        df = similar(x)
+        cache = FiniteDiff.GradientCache(df, x, Val(:forward))
+        for point in (x, 2x)
+            calls[] = 0
+            FiniteDiff.finite_difference_gradient!(df, f, point, cache)
+            @test calls[] == perturbations + 1
+            @test df ≈ 2point rtol=5sqrt(eps(real(T)))
+        end
+        with_fx = FiniteDiff.GradientCache(sum(abs2, x), copy(x), copy(x), copy(x),
+            Val(:forward), T)
+        calls[] = 0
+        FiniteDiff.finite_difference_gradient!(df, f, x, with_fx)
+        @test calls[] == perturbations
+        @test df ≈ 2x rtol=5sqrt(eps(real(T)))
+    end
+    empty_x = zeros(0, 2)
+    @test FiniteDiff.finite_difference_gradient(_ -> error("empty input"),
+        empty_x, Val(:forward)) == empty_x
+end
+
 f(x) = 2x[1] + x[2]^2
 x = rand(2)
 z = copy(x)
