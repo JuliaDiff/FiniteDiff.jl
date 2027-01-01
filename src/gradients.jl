@@ -211,7 +211,8 @@ end
         returntype::Type{T2}=eltype(df),
         inplace::Type{Val{T3}}=Val{true};
         relstep=default_relstep(fdtype, eltype(x)),
-        absstep=relstep)
+        absstep=relstep,
+        dir=true)
 
 Gradients are either a vector->scalar map `f(x)`, or a scalar->vector map `f(fx,x)` if `inplace=Val{true}` and `fx=f(x)` if `inplace=Val{false}`.
 
@@ -228,9 +229,10 @@ function finite_difference_gradient!(
         c1 = nothing,
         c2 = nothing;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep)
+        absstep = relstep,
+        dir = true)
     cache = GradientCache(df, x, fdtype, returntype, inplace)
-    finite_difference_gradient!(df, f, x, cache, relstep = relstep, absstep = absstep)
+    finite_difference_gradient!(df, f, x, cache, relstep = relstep, absstep = absstep, dir = dir)
 end
 
 """
@@ -240,7 +242,7 @@ end
         x     :: AbstractArray{<:Number},
         cache :: GradientCache;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep
+        absstep = relstep,
         dir     = true)
 
 Gradients are either a vector->scalar map `f(x)`, or a scalar->vector map `f(fx,x)` if `inplace=Val{true}` and `fx=f(x)` if `inplace=Val{false}`.
@@ -319,10 +321,9 @@ function finite_difference_gradient!(
     if fdtype == Val(:forward)
         @inbounds for i in eachindex(x)
             if ArrayInterface.fast_scalar_indexing(c2)
-                epsilon = ArrayInterface.allowed_getindex(c2, i) * dir
+                epsilon = ArrayInterface.allowed_getindex(c2, i)
             else
-                epsilon = compute_epsilon(fdtype, one(eltype(x)), relstep, absstep, dir) *
-                          dir
+                epsilon = compute_epsilon(fdtype, one(eltype(x)), relstep, absstep, dir)
             end
             c1_old = ArrayInterface.allowed_getindex(c1, i)
             ArrayInterface.allowed_setindex!(c1, c1_old + epsilon, i)
@@ -351,10 +352,9 @@ function finite_difference_gradient!(
         copyto!(c3, x)
         @inbounds for i in eachindex(x)
             if ArrayInterface.fast_scalar_indexing(c2)
-                epsilon = ArrayInterface.allowed_getindex(c2, i) * dir
+                epsilon = ArrayInterface.allowed_getindex(c2, i)
             else
-                epsilon = compute_epsilon(fdtype, one(eltype(x)), relstep, absstep, dir) *
-                          dir
+                epsilon = compute_epsilon(fdtype, one(eltype(x)), relstep, absstep, dir)
             end
             c1_old = ArrayInterface.allowed_getindex(c1, i)
             ArrayInterface.allowed_setindex!(c1, c1_old + epsilon, i)

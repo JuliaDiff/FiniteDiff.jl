@@ -7,6 +7,11 @@
         f_x        :: Union{Nothing,T} = nothing)
 
 Single-point derivative of scalar->scalar maps.
+
+The keywords `relstep` and `absstep` set the relative step and its absolute
+floor. For forward differences, `dir` multiplies the step (use `-1` to step
+backwards). Central differences ignore `dir`, and complex steps use machine
+epsilon.
 """
 function finite_difference_derivative(
     f,
@@ -95,7 +100,9 @@ end
         returntype :: Type{T2} = eltype(x),      # return type of f
         fx         :: Union{Nothing,AbstractArray{<:Number}} = nothing,
         epsilon    :: Union{Nothing,AbstractArray{<:Real}} = nothing;
-        [epsilon_factor])
+        relstep = default_relstep(fdtype, eltype(x)),
+        absstep = relstep,
+        dir = true)
 
 Compute the derivative `df` of a scalar-valued map `f` at a collection of points `x`.
 
@@ -109,10 +116,11 @@ function finite_difference_derivative(
     fx = nothing,
     epsilon = nothing;
     relstep=default_relstep(fdtype, eltype(x)),
-    absstep=relstep)
+    absstep=relstep,
+    dir=true)
 
     df = fill(zero(returntype), size(x))
-    finite_difference_derivative!(df, f, x, fdtype, returntype, fx, epsilon; relstep=relstep, absstep=absstep)
+    finite_difference_derivative!(df, f, x, fdtype, returntype, fx, epsilon; relstep=relstep, absstep=absstep, dir=dir)
 end
 
 """
@@ -124,7 +132,9 @@ end
         returntype :: Type{T2} = eltype(x),
         fx         :: Union{Nothing,AbstractArray{<:Number}} = nothing,
         epsilon    :: Union{Nothing,AbstractArray{<:Real}}   = nothing;
-        [epsilon_factor])
+        relstep = default_relstep(fdtype, eltype(x)),
+        absstep = relstep,
+        dir = true)
 
 Compute the derivative `df` of a scalar-valued map `f` at a collection of points `x`.
 
@@ -139,10 +149,11 @@ function finite_difference_derivative!(
     fx = nothing,
     epsilon = nothing;
     relstep=default_relstep(fdtype, eltype(x)),
-    absstep=relstep)
+    absstep=relstep,
+    dir=true)
 
-    cache = DerivativeCache(x, fx, epsilon, fdtype, returntype)
-    finite_difference_derivative!(df, f, x, cache; relstep=relstep, absstep=absstep)
+    cache = DerivativeCache(x, fx, epsilon, fdtype isa Type ? fdtype : typeof(fdtype), returntype)
+    finite_difference_derivative!(df, f, x, cache; relstep=relstep, absstep=absstep, dir=dir)
 end
 
 """
