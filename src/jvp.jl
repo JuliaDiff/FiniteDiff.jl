@@ -112,7 +112,8 @@ end
         fdtype :: Type{T1}                = Val{:forward},
         f_in                              = nothing;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep)
+        absstep = relstep,
+        dir = true)
 
 Compute the Jacobian-vector product `J(x) * v` using finite differences.
 
@@ -130,6 +131,7 @@ computing the full Jacobian when only `J*v` is needed.
 # Keyword Arguments
 - `relstep`: Relative step size (default: method-dependent optimal value)
 - `absstep=relstep`: Absolute step size fallback
+- `dir=true`: Direction of the forward step (use `-1` to step backwards)
 
 The step is `ϵ = max(relstep*norm(x), absstep)*dir/norm(v)`, i.e. `relstep` and
 `absstep` set the size of the perturbation `ϵ*v` relative to `x`, and the result is
@@ -181,7 +183,8 @@ end
         v,
         cache::JVPCache;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep)
+        absstep = relstep,
+        dir = true)
 
 Cached.
 """
@@ -226,7 +229,8 @@ end
         returntype :: Type{T2}          = eltype(x),
         f_in       :: Union{T2,Nothing} = nothing;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep)
+        absstep = relstep,
+        dir = true)
 
 Cache-less.
 
@@ -242,7 +246,8 @@ function finite_difference_jvp!(jvp,
         fdtype = Val(:forward),
         f_in = nothing;
         relstep = default_relstep(fdtype, eltype(x)),
-        absstep = relstep)
+        absstep = relstep,
+        dir = true)
     if fdtype == Val(:forward)
         if isnothing(f_in)
             fx = zero(x)
@@ -258,7 +263,7 @@ function finite_difference_jvp!(jvp,
     else
         cache = JVPCache(x, fdtype)
     end
-    finite_difference_jvp!(jvp, f, x, v, cache, cache.fx1; relstep, absstep)
+    finite_difference_jvp!(jvp, f, x, v, cache, cache.fx1; relstep, absstep, dir)
 end
 
 """

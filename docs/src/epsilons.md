@@ -41,6 +41,26 @@ This ensures:
 - **Small values**: Use absolute step `absstep` to avoid underflow
 - **Direction**: Multiply by `dir` (±1) for forward differences
 
+### Keyword Arguments
+
+Most derivative, gradient, Jacobian and Jacobian-vector product methods accept
+the following keywords:
+
+- `relstep` scales the step with the magnitude of the input. Its default depends on the difference method and input type.
+- `absstep` sets the minimum step size. It defaults to `relstep`.
+- `dir` multiplies the forward step. Use `-1` to step backwards when the function is only defined on one side of the input. It defaults to `true` (one).
+
+Central differences evaluate both sides of the input and ignore `dir`.
+Complex step differentiation uses machine epsilon and ignores these step
+keywords. Hessian methods use central differences and accept `relstep` and
+`absstep`.
+
+For a scalar input, this example evaluates the function at `x - 0.01`:
+
+```julia
+FiniteDiff.finite_difference_derivative(exp, 0.0, Val(:forward); absstep=0.01, dir=-1)
+```
+
 ## Implementation
 
 The step size computation is handled by internal functions:
